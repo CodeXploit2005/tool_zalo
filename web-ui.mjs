@@ -1,0 +1,1422 @@
+#!/usr/bin/env node
+// @ts-nocheck
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Zalo, ThreadType, LoginQRCallbackEventType } from "zca-js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SESSION_FILE = path.resolve(__dirname, "session.json");
+const SESSIONS_DIR = path.resolve(__dirname, "sessions");
+const ACTIVE_FILE = path.join(SESSIONS_DIR, "_active.txt");
+const PORT = Number(process.env.PORT || 3456);
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleepJob = async (ms, job) => {
+    const end = Date.now() + Math.max(0, ms);
+    while (Date.now() < end) {
+        if (job?.stopRequested) return;
+        await sleep(Math.min(150, end - Date.now()));
+    }
+};
+const rnd = (a, b) => Math.floor(a + Math.random() * (b - a));
+
+const apiPool = new Map();
+let activeUid = null;
+let loginState = { status: "idle", qrDataUrl: null, uid: null, error: null };
+let currentJob = null;
+let multiScanJob = null;
+let listenerActive = false;
+let listenerError = null;
+const realtimeMap = new Map();
+
+function ensureSessionsDir() {
+    if (!fs.existsSync(SESSIONS_DIR)) fs.mkdirSync(SESSIONS_DIR, { recursive: true });
+    // Migrate legacy session.json if present and sessions dir is empty
+    if (fs.existsSync(SESSION_FILE)) {
+        try {
+            const legacy = JSON.parse(fs.readFileSync(SESSION_FILE, "utf8"));
+            if (legacy?.uid) {
+                const target = path.join(SESSIONS_DIR, `${legacy.uid}.json`);
+                if (!fs.existsSync(target)) {
+                    fs.writeFileSync(target, JSON.stringify(legacy, null, 2));
+                }
+                if (!fs.existsSync(ACTIVE_FILE)) {
+                    fs.writeFileSync(ACTIVE_FILE, String(legacy.uid));
+                }
+            }
+        } catch { /* ignore */ }
+    }
+    if (!activeUid && fs.existsSync(ACTIVE_FILE)) {
+        const u = fs.readFileSync(ACTIVE_FILE, "utf8").trim();
+        if (u && fs.existsSync(path.join(SESSIONS_DIR, `${u}.json`))) activeUid = u;
+    }
+}
+
+function listAccounts() {
+    ensureSessionsDir();
+    const files = fs.readdirSync(SESSIONS_DIR).filter((f) => f.endsWith(".json") && !f.startsWith("_"));
+    const out = [];
+    for (const f of files) {
+        try {
+            const d = JSON.parse(fs.readFileSync(path.join(SESSIONS_DIR, f), "utf8"));
+            if (d?.uid) {
+                out.push({
+                    uid: String(d.uid),
+                    name: d.name || `UID ${d.uid}`,
+                    phone: d.phone || "(ẩn)",
+                    avatar: d.avatar || "",
+                    savedAt: d.savedAt || "",
+                });
+            }
+        } catch { /* ignore */ }
+    }
+    if (!activeUid && out.length) {
+        activeUid = out[0].uid;
+        fs.writeFileSync(ACTIVE_FILE, activeUid);
+    }
+    return out;
+}
+
+function loadSession(uid = null) {
+    ensureSessionsDir();
+    const targetUid = uid || activeUid || listAccounts()[0]?.uid;
+    if (!targetUid) return null;
+    const fp = path.join(SESSIONS_DIR, `${targetUid}.json`);
+    if (!fs.existsSync(fp)) return null;
+    return JSON.parse(fs.readFileSync(fp, "utf8"));
+}
+
+function saveAccountSession(sessionObj) {
+    ensureSessionsDir();
+    const uid = String(sessionObj.uid);
+    fs.writeFileSync(path.join(SESSIONS_DIR, `${uid}.json`), JSON.stringify(sessionObj, null, 2));
+    fs.writeFileSync(SESSION_FILE, JSON.stringify(sessionObj, null, 2));
+    activeUid = uid;
+    fs.writeFileSync(ACTIVE_FILE, uid);
+    groupsCache.clear();
+    friendsCache.clear();
+}
+
+const groupsCache = new Map();
+const friendsCache = new Map();
+const CACHE_TTL_MS = 45000;
+
+function isRateLimitError(err) {
+    const msg = String(err?.message || err || "");
+    return err?.status === 429 || err?.response?.status === 429 || msg.includes("429") || msg.toLowerCase().includes("too many requests");
+}
+
+async function withRetry429(fn, retries = 2, baseMs = 1500) {
+    let lastErr;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+        try {
+            return await fn();
+        } catch (e) {
+            lastErr = e;
+            if (!isRateLimitError(e) || attempt === retries) throw e;
+            await sleep(baseMs * (attempt + 1));
+        }
+    }
+    throw lastErr;
+}
+
+function stopActiveListener() {
+    try {
+        if (activeUid && apiPool.has(activeUid) && listenerActive) {
+            apiPool.get(activeUid).listener.stop();
+        }
+    } catch { /* ignore */ }
+    listenerActive = false;
+    listenerError = null;
+}
+
+async function imageMetadataGetter(filePath) {
+    const stat = fs.statSync(filePath);
+    const size = stat.size;
+    let width = 800;
+    let height = 800;
+    try {
+        const fd = fs.openSync(filePath, "r");
+        const buf = Buffer.alloc(Math.min(65536, size));
+        const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+        fs.closeSync(fd);
+        // PNG
+        if (bytesRead >= 24 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+            width = buf.readUInt32BE(16);
+            height = buf.readUInt32BE(20);
+        } else if (bytesRead >= 10 && buf.toString("ascii", 0, 3) === "GIF") {
+            width = buf.readUInt16LE(6);
+            height = buf.readUInt16LE(8);
+        } else if (bytesRead >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+            let i = 2;
+            while (i + 9 < bytesRead) {
+                if (buf[i] !== 0xff) break;
+                const marker = buf[i + 1];
+                const len = buf.readUInt16BE(i + 2);
+                if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+                    height = buf.readUInt16BE(i + 5);
+                    width = buf.readUInt16BE(i + 7);
+                    break;
+                }
+                if (len < 2) break;
+                i += 2 + len;
+            }
+        } else if (bytesRead >= 30 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP") {
+            const chunk = buf.toString("ascii", 12, 16);
+            if (chunk === "VP8X") {
+                width = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+                height = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+            } else if (chunk === "VP8 ") {
+                width = buf.readUInt16LE(26) & 0x3fff;
+                height = buf.readUInt16LE(28) & 0x3fff;
+            } else if (chunk === "VP8L") {
+                const bits = buf.readUInt32LE(21);
+                width = (bits & 0x3fff) + 1;
+                height = ((bits >> 14) & 0x3fff) + 1;
+            }
+        }
+    } catch { /* fallback 800x800 */ }
+    return { width, height, size };
+}
+
+async function getApi(uid = null) {
+    const s = loadSession(uid);
+    if (!s) throw new Error("Chưa đăng nhập tài khoản nào. Hãy bấm Đăng nhập QR.");
+    const targetUid = String(s.uid);
+    activeUid = targetUid;
+    if (apiPool.has(targetUid)) return apiPool.get(targetUid);
+    const zalo = new Zalo({ selfListen: false, logging: false, imageMetadataGetter });
+    const api = await zalo.login({
+        imei: s.imei,
+        userAgent: s.userAgent,
+        language: s.language || "vi",
+        cookie: { url: "https://chat.zalo.me", cookies: s.cookies },
+        viewerKey: s.viewerKey,
+    });
+    apiPool.set(targetUid, api);
+    return api;
+}
+
+function parseIds(raw) {
+    if (!raw) return [];
+    const lines = String(raw).replace(/^\uFEFF/, "").split(/\r?\n/);
+    const out = [];
+    for (const line of lines) {
+        const t = line.trim();
+        if (!t || t.startsWith("#")) continue;
+        const parts = t.includes(",") || t.includes(";") ? [t.split(/[,;]/)[0]] : t.split(/\s+/);
+        for (const p of parts) {
+            const num = p.replace(/[^\d]/g, "");
+            if (num) out.push(num);
+        }
+    }
+    return [...new Set(out)];
+}
+
+function spinText(template, name = "") {
+    let text = String(template || "").replace(/\{name\}/gi, name || "bạn");
+    // Replace {opt1|opt2|opt3} recursively for simple spin patterns
+    let guard = 0;
+    while (/\{([^{}]+)\|([^{}]+)\}/.test(text) && guard++ < 10) {
+        text = text.replace(/\{([^{}]+)\}/g, (full, inner) => {
+            if (!inner.includes("|")) return full;
+            const opts = inner.split("|");
+            return opts[Math.floor(Math.random() * opts.length)];
+        });
+    }
+    return text;
+}
+
+function json(res, status, data) {
+    res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify(data));
+}
+
+function readBody(req) {
+    return new Promise((resolve, reject) => {
+        let data = "";
+        req.on("data", (chunk) => {
+            data += chunk;
+            if (data.length > 30e6) {
+                reject(new Error("Payload quá lớn (tối đa 20MB tệp)"));
+                req.destroy();
+            }
+        });
+        req.on("end", () => {
+            try {
+                resolve(data ? JSON.parse(data) : {});
+            } catch {
+                reject(new Error("JSON không hợp lệ"));
+            }
+        });
+        req.on("error", reject);
+    });
+}
+
+function pushJobLog(msg) {
+    if (!currentJob) return;
+    const time = new Date().toLocaleTimeString("vi-VN", { hour12: false });
+    currentJob.logs.push(`[${time}] ${msg}`);
+    if (currentJob.logs.length > 500) currentJob.logs.shift();
+}
+
+function extractIdsFromMessage(m, chatSenders, baseIds) {
+    const d = m.data || {};
+    const uidFrom = String(d.uidFrom || "");
+    if (uidFrom && uidFrom !== "0") {
+        if (!chatSenders.has(uidFrom)) chatSenders.set(uidFrom, d.dName || "");
+        baseIds.add(uidFrom);
+    }
+    if (Array.isArray(d.mentions)) {
+        for (const mt of d.mentions) {
+            const u = String(mt?.uid || "");
+            if (u && u !== "0" && u !== "-1") {
+                if (!chatSenders.has(u)) chatSenders.set(u, "");
+                baseIds.add(u);
+            }
+        }
+    }
+    if (d.quote?.uidFrom) {
+        const q = String(d.quote.uidFrom);
+        if (q && q !== "0") {
+            if (!chatSenders.has(q)) chatSenders.set(q, "");
+            baseIds.add(q);
+        }
+    }
+    // System events (e.g. join/add member) stored inside content
+    try {
+        const c = typeof d.content === "string" && d.content.startsWith("{") ? JSON.parse(d.content) : d.content;
+        if (c && typeof c === "object") {
+            if (Array.isArray(c.updateMembers)) {
+                for (const um of c.updateMembers) {
+                    const u = String(um?.id || um?.uid || "");
+                    if (u && u !== "0") {
+                        if (!chatSenders.has(u)) chatSenders.set(u, um?.dName || um?.zaloName || "");
+                        baseIds.add(u);
+                    }
+                }
+            }
+            for (const key of ["uids", "memberIds", "members"]) {
+                if (Array.isArray(c[key])) {
+                    for (const rawU of c[key]) {
+                        const u = String(rawU?.id || rawU?.uid || rawU || "");
+                        if (u && u !== "0") {
+                            if (!chatSenders.has(u)) chatSenders.set(u, rawU?.dName || rawU?.zaloName || "");
+                            baseIds.add(u);
+                        }
+                    }
+                }
+            }
+        }
+    } catch { /* ignore non-JSON content */ }
+}
+
+async function scanSingleGroupMembers(api, grid, { detail = true, scanChat = true, maxPages = 15, onProgress = null } = {}) {
+    const info = await api.getGroupInfo([grid]);
+    const g = info.gridInfoMap?.[grid];
+    if (!g) throw new Error("Không tìm thấy nhóm " + grid);
+
+    const memVerIds = (g.memVerList || []).map((v) => String(v).split("_")[0]).filter(Boolean);
+    const pendingIds = (g.pendingApprove?.uids || []).map((u) => String(u)).filter(Boolean);
+    const knownNormalIds = new Set([...(g.memberIds || []), ...memVerIds, ...pendingIds]);
+    const baseIds = new Set([...knownNormalIds, ...(g.currentMems || []).map((m) => m.id)]);
+    const base = new Map((g.currentMems || []).map((m) => [m.id, m]));
+
+    // If Realtime listener is active, pull recent reactions and merge any UIDs seen in this group
+    if (listenerActive) {
+        try {
+            api.listener.requestOldReactions(ThreadType.Group);
+            await sleep(600);
+        } catch { /* ignore */ }
+        for (const [uid, rm] of realtimeMap.entries()) {
+            if (rm.groupName === grid) {
+                baseIds.add(uid);
+                if (!base.has(uid) && rm.name) base.set(uid, { id: uid, dName: rm.name, zaloName: rm.zaloName });
+            }
+        }
+    }
+
+    const isHidden = Boolean(g.setting?.lockViewMember) || (baseIds.size <= 5 && (g.totalMember || 0) > 10);
+    const chatSenders = new Map();
+    const linkIds = new Set();
+    const boardIds = new Set();
+
+    // 1) Try getGroupLinkInfo pagination if group has globalId and we still have fewer IDs than totalMember
+    if (g.globalId && baseIds.size < (g.totalMember || 0)) {
+        const link = `https://zalo.me/g/${g.globalId}`;
+        for (let mp = 1; mp <= 5; mp++) {
+            try {
+                const li = await api.getGroupLinkInfo({ link, memberPage: mp });
+                const mems = li?.currentMems || [];
+                let added = 0;
+                for (const m of mems) {
+                    if (m?.id && !baseIds.has(m.id)) {
+                        baseIds.add(m.id);
+                        linkIds.add(m.id);
+                        base.set(m.id, m);
+                        added++;
+                    }
+                }
+                if (!li?.hasMoreMember || mems.length === 0 || added === 0) break;
+                await sleep(100);
+            } catch {
+                break;
+            }
+        }
+    }
+
+    // 2) Scan Bảng tin & Polls (getListBoard + getPollDetail) — captures voters in non-anonymous polls
+    if (scanChat || isHidden) {
+        try {
+            const board = await api.getListBoard({ page: 1, count: 50 }, grid);
+            for (const item of board?.items || []) {
+                const d = item?.data;
+                if (!d) continue;
+                if (d.creator) { baseIds.add(String(d.creator)); boardIds.add(String(d.creator)); }
+                if (d.creatorId) { baseIds.add(String(d.creatorId)); boardIds.add(String(d.creatorId)); }
+                if (d.editorId) { baseIds.add(String(d.editorId)); boardIds.add(String(d.editorId)); }
+                if (item.boardType === 3 && d.poll_id) {
+                    let poll = d;
+                    const hasVoters = Array.isArray(d.options) && d.options.some((o) => Array.isArray(o.voters) && o.voters.length > 0);
+                    if (!hasVoters && !d.is_anonymous) {
+                        try {
+                            poll = await api.getPollDetail(d.poll_id);
+                        } catch { /* ignore */ }
+                    }
+                    for (const opt of poll?.options || []) {
+                        for (const vUid of opt?.voters || []) {
+                            const u = String(vUid || "");
+                            if (u && u !== "0") {
+                                baseIds.add(u);
+                                boardIds.add(u);
+                                if (!chatSenders.has(u)) chatSenders.set(u, "");
+                            }
+                        }
+                    }
+                }
+            }
+        } catch { /* ignore board errors */ }
+    }
+
+    if (scanChat && (isHidden || baseIds.size < (g.totalMember || 0))) {
+        let lastMsgId = undefined;
+        let isOld = false;
+        const limit = maxPages === 0 ? 1000 : Math.min(1000, maxPages);
+        for (let page = 0; page < limit; page++) {
+            if (onProgress && page % 5 === 0) onProgress(`Đang đọc trang chat ${page + 1}... (${chatSenders.size} người)`);
+            try {
+                const r = await api.getCloudMessage(grid, lastMsgId, { isOld });
+                const msgs = r.groupMsgs || [];
+                for (const m of msgs) {
+                    extractIdsFromMessage(m, chatSenders, baseIds);
+                }
+                if (!r.hasMore || (r.isFiltered === 1 && !msgs.length) || !r.lastMsgId || r.lastMsgId === lastMsgId) {
+                    break;
+                }
+                lastMsgId = r.lastMsgId;
+                isOld = Boolean(r.isOld);
+                await sleep(50);
+            } catch {
+                break;
+            }
+        }
+    }
+
+    const ids = [...baseIds];
+    const members = [];
+
+    const buildMember = (id, pr) => {
+        const b = base.get(id) || {};
+        const chatName = chatSenders.get(id) || "";
+        const isAdmin = (g.adminIds || []).includes(id);
+        const fromBoard = boardIds.has(id) && !knownNormalIds.has(id);
+        const fromLink = linkIds.has(id) && !knownNormalIds.has(id);
+        const fromChat = chatSenders.has(id) && !knownNormalIds.has(id) && !fromBoard && !fromLink;
+        return {
+            uid: id,
+            name: pr?.displayName || b.dName || b.zaloName || chatName,
+            zaloName: pr?.zaloName || b.zaloName || chatName,
+            isAdmin,
+            fromChat,
+            fromBoard,
+            fromLink,
+            groupName: g.name,
+            avatar: pr?.avatar || b.avatar || "",
+        };
+    };
+
+    if (detail && ids.length) {
+        for (let i = 0; i < ids.length; i += 40) {
+            const chunk = ids.slice(i, i + 40);
+            try {
+                const p = await api.getGroupMembersInfo(chunk);
+                for (const id of chunk) {
+                    members.push(buildMember(id, p.profiles?.[id]));
+                }
+            } catch {
+                for (const id of chunk) {
+                    members.push(buildMember(id, null));
+                }
+            }
+            if (i + 40 < ids.length) await sleep(120);
+        }
+    } else {
+        for (const id of ids) {
+            members.push(buildMember(id, null));
+        }
+    }
+
+    return {
+        groupName: g.name,
+        totalMember: g.totalMember || ids.length,
+        isHidden,
+        scannedFromChat: chatSenders.size,
+        members,
+    };
+}
+
+async function startQrLogin() {
+    if (loginState.status === "waiting_qr" || loginState.status === "scanned") return;
+    loginState = { status: "waiting_qr", qrDataUrl: null, uid: null, error: null };
+    stopActiveListener();
+    realtimeMap.clear();
+    currentJob = null;
+    multiScanJob = null;
+
+    (async () => {
+        try {
+            const zalo = new Zalo({ selfListen: false, logging: false, imageMetadataGetter });
+            let saved = null;
+            const api = await zalo.loginQR({}, (ev) => {
+                switch (ev.type) {
+                    case LoginQRCallbackEventType.QRCodeGenerated: {
+                        const img = ev.data?.image || "";
+                        const dataUrl = img.startsWith("data:") ? img : `data:image/png;base64,${img}`;
+                        loginState.qrDataUrl = dataUrl;
+                        loginState.status = "waiting_qr";
+                        try {
+                            const b64 = img.replace(/^data:image\/png;base64,/, "");
+                            if (b64) fs.writeFileSync(path.resolve(__dirname, "qr.png"), Buffer.from(b64, "base64"));
+                        } catch { /* ignore */ }
+                        break;
+                    }
+                    case LoginQRCallbackEventType.QRCodeScanned:
+                        loginState.status = "scanned";
+                        break;
+                    case LoginQRCallbackEventType.QRCodeExpired:
+                        loginState.status = "error";
+                        loginState.error = "QR hết hạn, hãy bấm Đăng nhập QR lại.";
+                        break;
+                    case LoginQRCallbackEventType.QRCodeDeclined:
+                        loginState.status = "error";
+                        loginState.error = "Đã từ chối trên điện thoại.";
+                        break;
+                    case LoginQRCallbackEventType.GotLoginInfo:
+                        saved = ev.data;
+                        break;
+                }
+            });
+
+            const ctx = api.getContext();
+            const cookies = ctx.cookie.serializeSync().cookies;
+            const info = await api.fetchAccountInfo().catch(() => null);
+            const p = info?.profile || {};
+            const s = {
+                imei: ctx.imei,
+                userAgent: ctx.userAgent,
+                language: ctx.language,
+                uid: String(ctx.uid),
+                name: p.displayName || p.zaloName || `UID ${ctx.uid}`,
+                phone: p.phoneNumber || "(ẩn)",
+                avatar: p.avatar || "",
+                cookies,
+                viewerKey: ctx.loginInfo?.viewerkey || saved?.viewerkey || undefined,
+                savedAt: new Date().toISOString(),
+            };
+            saveAccountSession(s);
+            apiPool.set(String(ctx.uid), api);
+            loginState = { status: "ok", qrDataUrl: null, uid: String(ctx.uid), error: null };
+        } catch (e) {
+            loginState = { status: "error", qrDataUrl: null, uid: null, error: e.message || String(e) };
+        }
+    })();
+}
+
+async function runInviteJob({ grid, link = "", idsRaw, batch = 3, delay = 5, dry = false, maxTargets = 0 }) {
+    const uids = parseIds(idsRaw);
+    if (!uids.length) throw new Error("Danh sách UID trống");
+
+    const api = await getApi();
+    let targetGrid = String(grid || "").trim();
+    if (!targetGrid && link && String(link).trim()) {
+        const li = await api.getGroupLinkInfo({ link: String(link).trim() });
+        targetGrid = String(li?.groupId || "");
+    }
+    if (!targetGrid) throw new Error("Thiếu nhóm đích (chọn nhóm hoặc dán link nhóm)");
+    grid = targetGrid;
+    const selfUid = String(api.getContext().uid);
+
+    let existing = new Set();
+    try {
+        const info = await api.getGroupInfo([grid]);
+        const g = info.gridInfoMap?.[grid];
+        const memVerIds = (g?.memVerList || []).map((v) => String(v).split("_")[0]).filter(Boolean);
+        existing = new Set([...(g?.memberIds || []), ...(g?.currentMems || []).map((m) => m.id), ...memVerIds]);
+    } catch { /* ignore */ }
+
+    let queue = uids.filter((u) => !existing.has(u) && u !== selfUid);
+    if (Number(maxTargets) > 0) queue = queue.slice(0, Number(maxTargets));
+    currentJob = {
+        id: Date.now(),
+        type: "invite",
+        running: true,
+        stopRequested: false,
+        total: queue.length,
+        done: 0,
+        sent: 0,
+        errors: 0,
+        logs: [],
+    };
+    pushJobLog(`Bắt đầu mời ${queue.length} UID vào nhóm ${grid} (bỏ qua ${uids.length - queue.length} trùng/bản thân). ${dry ? "[DRY RUN]" : ""}`);
+
+    (async () => {
+        try {
+            const bSize = Math.max(1, Number(batch) || 3);
+            const dSec = Math.max(1, Number(delay) || 5);
+            for (let i = 0; i < queue.length; i += bSize) {
+                if (currentJob.stopRequested) {
+                    pushJobLog("Đã dừng theo yêu cầu.");
+                    break;
+                }
+                const chunk = queue.slice(i, i + bSize);
+                if (dry) {
+                    currentJob.done += chunk.length;
+                    pushJobLog(`[DRY] Mời: ${chunk.join(", ")}`);
+                } else {
+                    try {
+                        const r = await api.addUserToGroup(chunk.length === 1 ? chunk[0] : chunk, grid);
+                        const errSet = new Set(r.errorMembers || []);
+                        const okCount = chunk.filter((u) => !errSet.has(u)).length;
+                        currentJob.sent += okCount;
+                        currentJob.errors += chunk.length - okCount;
+                        currentJob.done += chunk.length;
+                        pushJobLog(`Batch ${i + 1}-${i + chunk.length}: OK ${okCount}/${chunk.length}${errSet.size ? ` (lỗi: ${[...errSet].join(",")})` : ""}`);
+                    } catch (e) {
+                        currentJob.errors += chunk.length;
+                        currentJob.done += chunk.length;
+                        pushJobLog(`Lỗi batch ${i + 1}: ${e.message || e}`);
+                    }
+                }
+                if (i + bSize < queue.length && !currentJob.stopRequested) {
+                    await sleepJob(dSec * 1000 + rnd(-dSec * 400, dSec * 600), currentJob);
+                }
+            }
+            pushJobLog(`Hoàn tất! Đã gửi OK: ${currentJob.sent}/${currentJob.total}, Lỗi: ${currentJob.errors}`);
+        } finally {
+            currentJob.running = false;
+        }
+    })();
+}
+
+async function runJoinJob({ linksRaw, delay = 5, maxTargets = 0 }) {
+    let links = [
+        ...new Set(
+            String(linksRaw || "")
+                .split(/[\r\n\s,;]+/)
+                .map((s) => s.trim())
+                .filter((s) => s && (s.includes("zalo.me/g/") || s.startsWith("http")))
+        ),
+    ];
+    if (Number(maxTargets) > 0) links = links.slice(0, Number(maxTargets));
+    if (!links.length) throw new Error("Không tìm thấy link nhóm Zalo hợp lệ nào");
+    const api = await getApi();
+
+    currentJob = {
+        id: Date.now(),
+        type: "join",
+        running: true,
+        stopRequested: false,
+        total: links.length,
+        done: 0,
+        sent: 0,
+        errors: 0,
+        logs: [],
+    };
+    pushJobLog(`Bắt đầu tham gia ${links.length} nhóm qua link...`);
+
+    (async () => {
+        try {
+            const dSec = Math.max(1, Number(delay) || 5);
+            for (let i = 0; i < links.length; i++) {
+                if (currentJob.stopRequested) {
+                    pushJobLog("Đã dừng theo yêu cầu.");
+                    break;
+                }
+                const link = links[i];
+                try {
+                    await api.joinGroupLink(link);
+                    currentJob.sent += 1;
+                    currentJob.done += 1;
+                    pushJobLog(`OK (${i + 1}/${links.length}) Đã tham gia: ${link}`);
+                } catch (e) {
+                    const msg = e.message || String(e);
+                    currentJob.errors += 1;
+                    currentJob.done += 1;
+                    const hint = msg.includes("240")
+                        ? " (chờ admin duyệt)"
+                        : msg.includes("178")
+                            ? " (đã ở trong nhóm)"
+                            : "";
+                    pushJobLog(`Lỗi (${i + 1}/${links.length}) ${link}: ${msg}${hint}`);
+                }
+                if (i + 1 < links.length && !currentJob.stopRequested) {
+                    await sleepJob(dSec * 1000 + rnd(-dSec * 300, dSec * 500), currentJob);
+                }
+            }
+            pushJobLog(`Hoàn tất! Thành công: ${currentJob.sent}/${currentJob.total}, Lỗi/Chờ duyệt: ${currentJob.errors}`);
+        } finally {
+            currentJob.running = false;
+        }
+    })();
+}
+
+async function runAddFriendJob({ idsRaw, msg = "Chào {name}, kết bạn với mình nhé!", delay = 8, dry = false, namesMap = {}, maxTargets = 0 }) {
+    const ids = parseIds(idsRaw);
+    if (!ids.length) throw new Error("Danh sách UID trống");
+    const api = await getApi();
+    const selfUid = String(api.getContext().uid);
+    let queue = ids.filter((id) => id !== selfUid);
+    if (Number(maxTargets) > 0) queue = queue.slice(0, Number(maxTargets));
+
+    currentJob = {
+        id: Date.now(),
+        type: "addfriend",
+        running: true,
+        stopRequested: false,
+        total: queue.length,
+        done: 0,
+        sent: 0,
+        errors: 0,
+        logs: [],
+    };
+    pushJobLog(`Bắt đầu gửi lời mời kết bạn tới ${queue.length} UID. ${dry ? "[DRY RUN]" : ""}`);
+
+    (async () => {
+        try {
+            const dSec = Math.max(1, Number(delay) || 8);
+            for (let i = 0; i < queue.length; i++) {
+                if (currentJob.stopRequested) {
+                    pushJobLog("Đã dừng theo yêu cầu.");
+                    break;
+                }
+                const id = queue[i];
+                const finalMsg = spinText(msg, namesMap[id] || "");
+                if (dry) {
+                    currentJob.done += 1;
+                    pushJobLog(`[DRY] Kết bạn (${i + 1}/${queue.length}) -> ${id}: "${finalMsg.slice(0, 60)}"`);
+                } else {
+                    try {
+                        await api.sendFriendRequest(finalMsg, id);
+                        currentJob.sent += 1;
+                        currentJob.done += 1;
+                        pushJobLog(`OK (${i + 1}/${queue.length}) đã gửi kết bạn -> ${id}`);
+                    } catch (e) {
+                        currentJob.errors += 1;
+                        currentJob.done += 1;
+                        pushJobLog(`Lỗi (${i + 1}/${queue.length}) -> ${id}: ${e.message || e}`);
+                    }
+                }
+                if (i + 1 < queue.length && !currentJob.stopRequested) {
+                    await sleepJob(dSec * 1000 + rnd(-dSec * 400, dSec * 600), currentJob);
+                }
+            }
+            pushJobLog(`Hoàn tất! Gửi kết bạn OK: ${currentJob.sent}/${currentJob.total}, Lỗi: ${currentJob.errors}`);
+        } finally {
+            currentJob.running = false;
+        }
+    })();
+}
+
+async function runSendJob({ targetType, idsRaw, msg = "", delay = 8, dry = false, namesMap = {}, files = [], repeatCount = 1, maxTargets = 0 }) {
+    const ids = parseIds(idsRaw);
+    if (!ids.length) throw new Error("Danh sách ID đích trống");
+    const hasFiles = Array.isArray(files) && files.length > 0;
+    if ((!msg || !msg.trim()) && !hasFiles) throw new Error("Cần nhập nội dung tin nhắn hoặc chọn ít nhất 1 tệp/ảnh");
+
+    const uploadDir = path.resolve(__dirname, "uploads");
+    const tempFiles = [];
+    if (hasFiles && !dry) {
+        if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
+        for (const f of files) {
+            const safeName = `${Date.now()}-${String(f.name || "file.bin").replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+            const fp = path.join(uploadDir, safeName);
+            const b64 = String(f.base64 || "").replace(/^data:[^;]+;base64,/, "");
+            fs.writeFileSync(fp, Buffer.from(b64, "base64"));
+            tempFiles.push(fp);
+        }
+    }
+
+    const isGroup = targetType === "group";
+    const type = isGroup ? ThreadType.Group : ThreadType.User;
+    const api = await getApi();
+    const selfUid = String(api.getContext().uid);
+    let queue = isGroup ? ids : ids.filter((id) => id !== selfUid);
+    if (Number(maxTargets) > 0) queue = queue.slice(0, Number(maxTargets));
+    const repeat = Math.max(1, Math.min(200, Number(repeatCount) || 1));
+    const totalTasks = queue.length * repeat;
+
+    currentJob = {
+        id: Date.now(),
+        type: "send",
+        running: true,
+        stopRequested: false,
+        total: totalTasks,
+        done: 0,
+        sent: 0,
+        errors: 0,
+        logs: [],
+    };
+    pushJobLog(`Bắt đầu gửi tới ${queue.length} ${isGroup ? "nhóm" : "cá nhân"} × ${repeat} lần = ${totalTasks} lượt${hasFiles ? ` (kèm ${files.length} tệp/ảnh)` : ""}. ${dry ? "[DRY RUN]" : ""}`);
+
+    (async () => {
+        try {
+            const dSec = Math.max(1, Number(delay) || 8);
+            let step = 0;
+            for (let rIdx = 0; rIdx < repeat; rIdx++) {
+                if (currentJob.stopRequested) break;
+                for (let i = 0; i < queue.length; i++) {
+                    if (currentJob.stopRequested) {
+                        pushJobLog("Đã dừng theo yêu cầu.");
+                        break;
+                    }
+                    step++;
+                    const id = queue[i];
+                    const finalMsg = msg?.trim() ? spinText(msg, namesMap[id] || "") : "";
+                    if (dry) {
+                        currentJob.done += 1;
+                        pushJobLog(`[DRY] (${step}/${totalTasks}) -> ${id}: "${finalMsg.slice(0, 50)}"${hasFiles ? ` + ${files.length} file` : ""}`);
+                    } else {
+                        try {
+                            const content = tempFiles.length > 0 ? { msg: finalMsg, attachments: tempFiles } : finalMsg;
+                            const r = await api.sendMessage(content, id, type);
+                            currentJob.sent += 1;
+                            currentJob.done += 1;
+                            pushJobLog(`OK (${step}/${totalTasks}) -> ${id} (msgId=${r?.message?.msgId ?? r?.attachment?.[0]?.msgId ?? ""})`);
+                        } catch (e) {
+                            currentJob.errors += 1;
+                            currentJob.done += 1;
+                            pushJobLog(`Lỗi (${step}/${totalTasks}) -> ${id}: ${e.message || e}`);
+                        }
+                    }
+                    if (step < totalTasks && !currentJob.stopRequested) {
+                        await sleepJob(dSec * 1000 + rnd(-dSec * 400, dSec * 600), currentJob);
+                    }
+                }
+            }
+            pushJobLog(`Hoàn tất! Gửi OK: ${currentJob.sent}/${currentJob.total}, Lỗi: ${currentJob.errors}`);
+        } finally {
+            for (const fp of tempFiles) {
+                try { fs.unlinkSync(fp); } catch { /* ignore */ }
+            }
+            currentJob.running = false;
+        }
+    })();
+}
+
+const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, `http://localhost:${PORT}`);
+    try {
+        if (req.method === "GET" && url.pathname === "/") {
+            res.writeHead(302, { Location: "http://localhost:3000" });
+            res.end();
+            return;
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/accounts") {
+            const accounts = listAccounts();
+            return json(res, 200, { activeUid, accounts });
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/accounts/check") {
+            const accounts = listAccounts();
+            const prevActive = activeUid;
+            const results = [];
+            for (const acc of accounts) {
+                try {
+                    const s = loadSession(acc.uid);
+                    const api = await getApi(acc.uid);
+                    const info = await api.fetchAccountInfo().catch(() => null);
+                    const p = info?.profile || {};
+                    const updated = {
+                        ...s,
+                        name: p.displayName || p.zaloName || acc.name,
+                        phone: p.phoneNumber || acc.phone || "(ẩn)",
+                        avatar: p.avatar || acc.avatar || "",
+                    };
+                    fs.writeFileSync(path.join(SESSIONS_DIR, `${acc.uid}.json`), JSON.stringify(updated, null, 2));
+                    results.push({
+                        uid: acc.uid,
+                        name: updated.name,
+                        phone: updated.phone,
+                        avatar: updated.avatar,
+                        savedAt: updated.savedAt || acc.savedAt,
+                        live: true,
+                    });
+                } catch (e) {
+                    apiPool.delete(acc.uid);
+                    results.push({
+                        ...acc,
+                        live: false,
+                        checkError: e.message || "Phiên hết hạn",
+                    });
+                }
+            }
+            activeUid = prevActive;
+            return json(res, 200, { activeUid, accounts: results });
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/accounts/switch") {
+            const { uid } = await readBody(req);
+            if (!uid) return json(res, 400, { error: "Thiếu UID tài khoản" });
+            const s = loadSession(String(uid));
+            if (!s) return json(res, 404, { error: "Không tìm thấy phiên của tài khoản này" });
+            stopActiveListener();
+            realtimeMap.clear();
+            groupsCache.clear();
+            friendsCache.clear();
+            activeUid = String(uid);
+            fs.writeFileSync(ACTIVE_FILE, activeUid);
+            fs.writeFileSync(SESSION_FILE, JSON.stringify(s, null, 2));
+            return json(res, 200, { activeUid });
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/logout") {
+            const body = await readBody(req).catch(() => ({}));
+            const targetUid = String(body?.uid || activeUid || "");
+            if (targetUid) {
+                if (targetUid === activeUid) {
+                    stopActiveListener();
+                    realtimeMap.clear();
+                }
+                apiPool.delete(targetUid);
+                groupsCache.clear();
+                friendsCache.clear();
+                const fp = path.join(SESSIONS_DIR, `${targetUid}.json`);
+                try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch { /* ignore */ }
+                try {
+                    if (fs.existsSync(SESSION_FILE)) {
+                        const cur = JSON.parse(fs.readFileSync(SESSION_FILE, "utf8"));
+                        if (String(cur?.uid) === targetUid) fs.unlinkSync(SESSION_FILE);
+                    }
+                } catch { /* ignore */ }
+                if (activeUid === targetUid) activeUid = null;
+            }
+            const remaining = listAccounts();
+            if (activeUid) {
+                const nextS = loadSession(activeUid);
+                if (nextS) fs.writeFileSync(SESSION_FILE, JSON.stringify(nextS, null, 2));
+                fs.writeFileSync(ACTIVE_FILE, activeUid);
+            } else {
+                try { if (fs.existsSync(ACTIVE_FILE)) fs.unlinkSync(ACTIVE_FILE); } catch { /* ignore */ }
+            }
+            return json(res, 200, { activeUid, accounts: remaining });
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/me") {
+            const s = loadSession();
+            if (!s) return json(res, 200, { loggedIn: false, accounts: listAccounts() });
+            try {
+                const api = await getApi(s.uid);
+                const ctx = api.getContext();
+                const info = await api.fetchAccountInfo().catch(() => null);
+                const p = info?.profile || {};
+                const updated = {
+                    ...s,
+                    name: p.displayName || p.zaloName || s.name || "Đã đăng nhập",
+                    phone: p.phoneNumber || s.phone || "(ẩn)",
+                    avatar: p.avatar || s.avatar || "",
+                };
+                saveAccountSession(updated);
+                return json(res, 200, {
+                    loggedIn: true,
+                    uid: String(ctx.uid),
+                    name: updated.name,
+                    phone: updated.phone,
+                    avatar: updated.avatar,
+                    savedAt: s.savedAt,
+                    accounts: listAccounts(),
+                });
+            } catch (e) {
+                if (s?.uid) apiPool.delete(String(s.uid));
+                return json(res, 200, { loggedIn: false, error: e.message, accounts: listAccounts() });
+            }
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/login") {
+            await startQrLogin();
+            return json(res, 200, loginState);
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/login/status") {
+            return json(res, 200, loginState);
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/groups") {
+            const mergeAll = url.searchParams.get("all") === "1";
+            const force = url.searchParams.get("force") === "1";
+            const cacheKey = `${activeUid || "default"}_${mergeAll ? "all" : "one"}`;
+            const cached = groupsCache.get(cacheKey);
+            if (!force && cached && Date.now() - cached.ts < CACHE_TTL_MS) {
+                return json(res, 200, { groups: cached.data, cached: true });
+            }
+
+            const fetchGroupsForApi = async (api, ownerUid = "", ownerName = "") => {
+                const resAll = await withRetry429(() => api.getAllGroups());
+                const grids = Object.keys(resAll.gridVerMap || {});
+                const list = [];
+                for (let i = 0; i < grids.length; i += 20) {
+                    const chunk = grids.slice(i, i + 20);
+                    try {
+                        const info = await withRetry429(() => api.getGroupInfo(chunk), 2, 1200);
+                        for (const gid of Object.keys(info.gridInfoMap || {})) {
+                            const g = info.gridInfoMap[gid];
+                            list.push({
+                                grid: gid,
+                                name: g.name,
+                                total: g.totalMember,
+                                max: g.maxMember,
+                                avatar: g.avt || g.fullAvt || "",
+                                isHidden: Boolean(g.setting?.lockViewMember),
+                                isReadOnly: Boolean(g.setting?.lockSendMsg),
+                                isAdmin: (g.adminIds || []).includes(String(api.getContext().uid)),
+                                link: g.globalId ? `https://zalo.me/g/${g.globalId}` : "",
+                                ...(ownerUid ? { ownerUid, ownerName } : {}),
+                            });
+                        }
+                    } catch { /* ignore chunk error */ }
+                    if (i + 20 < grids.length) await sleep(350);
+                }
+                return list;
+            };
+
+            try {
+                if (!mergeAll) {
+                    const api = await getApi();
+                    const out = await fetchGroupsForApi(api);
+                    out.sort((a, b) => b.total - a.total);
+                    groupsCache.set(cacheKey, { ts: Date.now(), data: out });
+                    return json(res, 200, { groups: out });
+                }
+
+                const accounts = listAccounts();
+                if (!accounts.length) {
+                    const api = await getApi();
+                    const out = await fetchGroupsForApi(api);
+                    out.sort((a, b) => b.total - a.total);
+                    groupsCache.set(cacheKey, { ts: Date.now(), data: out });
+                    return json(res, 200, { groups: out });
+                }
+
+                const merged = new Map();
+                let lastErr = null;
+                for (let idx = 0; idx < accounts.length; idx++) {
+                    const acc = accounts[idx];
+                    try {
+                        const api = await getApi(acc.uid);
+                        const items = await fetchGroupsForApi(api, acc.uid, acc.name || acc.uid);
+                        for (const item of items) {
+                            const existing = merged.get(item.grid);
+                            if (!existing || (!existing.isAdmin && item.isAdmin)) {
+                                merged.set(item.grid, item);
+                            }
+                        }
+                    } catch (err) {
+                        lastErr = err;
+                    }
+                    if (idx + 1 < accounts.length) await sleep(350);
+                }
+                if (merged.size === 0 && lastErr) throw lastErr;
+                const out = [...merged.values()].sort((a, b) => b.total - a.total);
+                groupsCache.set(cacheKey, { ts: Date.now(), data: out });
+                return json(res, 200, { groups: out });
+            } catch (err) {
+                if (cached?.data?.length) {
+                    return json(res, 200, { groups: cached.data, stale: true });
+                }
+                throw err;
+            }
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/find-user") {
+            const phone = url.searchParams.get("phone")?.trim();
+            if (!phone) return json(res, 400, { error: "Thiếu số điện thoại" });
+            const api = await getApi();
+            const u = await api.findUser(phone);
+            if (!u || !u.uid) return json(res, 404, { error: "Không tìm thấy tài khoản Zalo với SĐT này" });
+            return json(res, 200, {
+                uid: String(u.uid),
+                name: u.display_name || u.zalo_name || "",
+                zaloName: u.zalo_name || "",
+                avatar: u.avatar || "",
+                phone,
+            });
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/add-friends") {
+            if (currentJob?.running) return json(res, 409, { error: "Đang có tác vụ khác đang chạy." });
+            const body = await readBody(req);
+            await runAddFriendJob(body);
+            return json(res, 200, { started: true, jobId: currentJob.id });
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/friends") {
+            const mergeAll = url.searchParams.get("all") === "1";
+            const force = url.searchParams.get("force") === "1";
+            const cacheKey = `${activeUid || "default"}_${mergeAll ? "all" : "one"}`;
+            const cached = friendsCache.get(cacheKey);
+            if (!force && cached && Date.now() - cached.ts < CACHE_TTL_MS) {
+                return json(res, 200, { friends: cached.data, cached: true });
+            }
+
+            const mapFriends = (list, ownerUid = "", ownerName = "") =>
+                (list || []).map((f) => ({
+                    uid: String(f.userId || f.uid || ""),
+                    name: f.displayName || f.zaloName || "",
+                    zaloName: f.zaloName || "",
+                    phone: f.phoneNumber || "",
+                    avatar: f.avatar || "",
+                    ...(ownerUid ? { ownerUid, ownerName } : {}),
+                })).filter((f) => f.uid);
+
+            try {
+                if (!mergeAll) {
+                    const api = await getApi();
+                    const list = await withRetry429(() => api.getAllFriends());
+                    const out = mapFriends(list);
+                    friendsCache.set(cacheKey, { ts: Date.now(), data: out });
+                    return json(res, 200, { friends: out });
+                }
+
+                const accounts = listAccounts();
+                if (!accounts.length) {
+                    const api = await getApi();
+                    const list = await withRetry429(() => api.getAllFriends());
+                    const out = mapFriends(list);
+                    friendsCache.set(cacheKey, { ts: Date.now(), data: out });
+                    return json(res, 200, { friends: out });
+                }
+
+                const merged = new Map();
+                let lastErr = null;
+                for (let idx = 0; idx < accounts.length; idx++) {
+                    const acc = accounts[idx];
+                    try {
+                        const api = await getApi(acc.uid);
+                        const list = await withRetry429(() => api.getAllFriends());
+                        for (const f of mapFriends(list, acc.uid, acc.name || acc.uid)) {
+                            if (!merged.has(f.uid)) merged.set(f.uid, f);
+                        }
+                    } catch (err) {
+                        lastErr = err;
+                    }
+                    if (idx + 1 < accounts.length) await sleep(350);
+                }
+                if (merged.size === 0 && lastErr) throw lastErr;
+                const out = [...merged.values()];
+                friendsCache.set(cacheKey, { ts: Date.now(), data: out });
+                return json(res, 200, { friends: out });
+            } catch (err) {
+                if (cached?.data?.length) {
+                    return json(res, 200, { friends: cached.data, stale: true });
+                }
+                throw err;
+            }
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/members") {
+            const grid = url.searchParams.get("grid");
+            const detail = url.searchParams.get("detail") === "1";
+            const scanChat = url.searchParams.get("chat") === "1";
+            const accountUid = url.searchParams.get("accountUid") || null;
+            const pagesParam = url.searchParams.get("pages");
+            const maxPages = pagesParam === null || pagesParam === "0" ? 0 : Math.min(1000, Math.max(1, Number(pagesParam)));
+            if (!grid) return json(res, 400, { error: "Thiếu grid" });
+            const api = await getApi(accountUid);
+            const data = await scanSingleGroupMembers(api, grid, { detail, scanChat, maxPages });
+            return json(res, 200, data);
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/scan-multi") {
+            if (multiScanJob?.running) return json(res, 409, { error: "Đang quét gộp nhóm rồi." });
+            const { grids = [], detail = true, chat = true, pages = 30 } = await readBody(req);
+            if (!grids.length) return json(res, 400, { error: "Chưa chọn nhóm nào" });
+
+            const api = await getApi();
+            const merged = new Map();
+            multiScanJob = {
+                running: true,
+                stopRequested: false,
+                totalGroups: grids.length,
+                doneGroups: 0,
+                currentGroup: "",
+                totalUnique: 0,
+                totalFromChat: 0,
+                members: [],
+            };
+
+            (async () => {
+                try {
+                    for (const grid of grids) {
+                        if (multiScanJob.stopRequested) break;
+                        multiScanJob.currentGroup = grid;
+                        try {
+                            const resScan = await scanSingleGroupMembers(api, grid, {
+                                detail,
+                                scanChat: chat,
+                                maxPages: Number(pages),
+                            });
+                            multiScanJob.currentGroup = resScan.groupName;
+                            multiScanJob.totalFromChat += resScan.scannedFromChat || 0;
+                            for (const m of resScan.members) {
+                                if (!merged.has(m.uid)) merged.set(m.uid, m);
+                            }
+                            multiScanJob.totalUnique = merged.size;
+                        } catch { /* ignore group error */ }
+                        multiScanJob.doneGroups += 1;
+                    }
+                    multiScanJob.members = [...merged.values()];
+                } finally {
+                    multiScanJob.running = false;
+                }
+            })();
+
+            return json(res, 200, { started: true });
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/scan-multi/status") {
+            return json(res, 200, multiScanJob || { running: false, members: [] });
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/scan-multi/stop") {
+            if (multiScanJob?.running) multiScanJob.stopRequested = true;
+            return json(res, 200, { stopping: true });
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/listen/start") {
+            const api = await getApi();
+            if (!listenerActive) {
+                listenerError = null;
+                api.listener.removeAllListeners("message");
+                api.listener.removeAllListeners("reaction");
+                api.listener.removeAllListeners("old_reactions");
+                api.listener.removeAllListeners("group_event");
+                api.listener.removeAllListeners("typing");
+                api.listener.removeAllListeners("error");
+                api.listener.removeAllListeners("disconnected");
+                api.listener.removeAllListeners("closed");
+
+                api.listener.on("message", (msg) => {
+                    if (msg.type === ThreadType.Group) {
+                        const uid = String(msg.data?.uidFrom || "");
+                        if (!uid || uid === "0") return;
+                        realtimeMap.set(uid, {
+                            uid,
+                            name: msg.data?.dName || "",
+                            zaloName: msg.data?.dName || "",
+                            isAdmin: false,
+                            fromChat: true,
+                            groupName: msg.threadId || "",
+                            lastSeen: new Date().toLocaleTimeString("vi-VN", { hour12: false }),
+                        });
+                    }
+                });
+                api.listener.on("reaction", (rx) => {
+                    if (rx.threadId) {
+                        const uid = String(rx.data?.uidFrom || "");
+                        if (!uid || uid === "0") return;
+                        if (!realtimeMap.has(uid)) {
+                            realtimeMap.set(uid, {
+                                uid,
+                                name: rx.data?.dName || "",
+                                zaloName: rx.data?.dName || "",
+                                isAdmin: false,
+                                fromChat: true,
+                                groupName: rx.threadId || "",
+                                lastSeen: new Date().toLocaleTimeString("vi-VN", { hour12: false }),
+                            });
+                        }
+                    }
+                });
+                api.listener.on("old_reactions", (reactions, isGroup) => {
+                    if (!isGroup) return;
+                    for (const rx of reactions || []) {
+                        const uid = String(rx.data?.uidFrom || "");
+                        if (!uid || uid === "0" || realtimeMap.has(uid)) continue;
+                        realtimeMap.set(uid, {
+                            uid,
+                            name: rx.data?.dName || "",
+                            zaloName: rx.data?.dName || "",
+                            isAdmin: false,
+                            fromChat: true,
+                            groupName: rx.threadId || "",
+                            lastSeen: new Date().toLocaleTimeString("vi-VN", { hour12: false }),
+                        });
+                    }
+                });
+                api.listener.on("group_event", (ev) => {
+                    const ums = ev.data?.updateMembers || [];
+                    for (const um of ums) {
+                        const uid = String(um?.id || "");
+                        if (!uid || uid === "0") continue;
+                        realtimeMap.set(uid, {
+                            uid,
+                            name: um?.dName || "",
+                            zaloName: um?.dName || "",
+                            isAdmin: false,
+                            fromChat: true,
+                            groupName: ev.threadId || "",
+                            lastSeen: new Date().toLocaleTimeString("vi-VN", { hour12: false }),
+                        });
+                    }
+                });
+                api.listener.on("typing", (tp) => {
+                    const gid = String(tp.data?.gid || "");
+                    const uid = String(tp.data?.uid || "");
+                    if (!gid || !uid || uid === "0" || realtimeMap.has(uid)) return;
+                    realtimeMap.set(uid, {
+                        uid,
+                        name: "",
+                        zaloName: "",
+                        isAdmin: false,
+                        fromChat: true,
+                        groupName: gid,
+                        lastSeen: new Date().toLocaleTimeString("vi-VN", { hour12: false }),
+                    });
+                });
+                api.listener.on("error", (err) => {
+                    listenerError = err?.message || "Lỗi kết nối WebSocket";
+                });
+                api.listener.on("disconnected", (code, reason) => {
+                    listenerActive = false;
+                    listenerError = code === 3000
+                        ? "Bị ngắt vì đăng nhập Zalo Web ở tab/nơi khác (3000)"
+                        : `Ngắt kết nối (${code}${reason ? ": " + reason : ""})`;
+                });
+                api.listener.on("closed", (code, reason) => {
+                    listenerActive = false;
+                    if (code !== 1000) {
+                        listenerError = `Đã đóng kết nối (${code}${reason ? ": " + reason : ""})`;
+                    }
+                });
+
+                try {
+                    api.listener.start({ retryOnClose: true });
+                    setTimeout(() => {
+                        try { api.listener.requestOldReactions(ThreadType.Group); } catch { /* ignore */ }
+                    }, 1500);
+                } catch (e) {
+                    if (!String(e.message || "").includes("Already started")) throw e;
+                }
+                listenerActive = true;
+            }
+            return json(res, 200, { active: true, count: realtimeMap.size, error: listenerError });
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/listen/stop") {
+            try {
+                const api = await getApi();
+                api.listener.stop();
+            } catch { /* ignore */ }
+            listenerActive = false;
+            listenerError = null;
+            return json(res, 200, { active: false, count: realtimeMap.size, error: null });
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/listen/pull-old") {
+            const api = await getApi();
+            if (!listenerActive) return json(res, 400, { error: "Hãy bật Bắt Realtime trước." });
+            try {
+                api.listener.requestOldReactions(ThreadType.Group);
+                api.listener.requestOldMessages(ThreadType.Group);
+            } catch { /* ignore */ }
+            return json(res, 200, { ok: true, count: realtimeMap.size });
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/listen/status") {
+            return json(res, 200, {
+                active: listenerActive,
+                count: realtimeMap.size,
+                error: listenerError,
+                members: [...realtimeMap.values()],
+            });
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/invite") {
+            if (currentJob?.running) return json(res, 409, { error: "Đang có tác vụ khác đang chạy." });
+            const body = await readBody(req);
+            await runInviteJob(body);
+            return json(res, 200, { started: true, jobId: currentJob.id });
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/send") {
+            if (currentJob?.running) return json(res, 409, { error: "Đang có tác vụ khác đang chạy." });
+            const body = await readBody(req);
+            await runSendJob(body);
+            return json(res, 200, { started: true, jobId: currentJob.id });
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/job") {
+            return json(res, 200, currentJob || { running: false, logs: [] });
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/job/stop") {
+            if (currentJob?.running && !currentJob.stopRequested) {
+                currentJob.stopRequested = true;
+                pushJobLog("Đang dừng tác vụ ngay lập tức...");
+            }
+            return json(res, 200, { stopping: true });
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/create-group") {
+            const { name, idsRaw } = await readBody(req);
+            const uids = parseIds(idsRaw);
+            if (!name?.trim()) return json(res, 400, { error: "Thiếu tên nhóm" });
+            if (!uids.length) return json(res, 400, { error: "Thiếu danh sách UID" });
+            const api = await getApi();
+            const r = await api.createGroup({ name: name.trim(), members: uids });
+            return json(res, 200, {
+                groupId: r.groupId,
+                successCount: (r.sucessMembers || []).length,
+                errorMembers: r.errorMembers || [],
+            });
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/join-groups") {
+            if (currentJob?.running) return json(res, 409, { error: "Đang có tác vụ khác đang chạy." });
+            const body = await readBody(req);
+            await runJoinJob(body);
+            return json(res, 200, { started: true, jobId: currentJob.id });
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/join-group") {
+            const { link } = await readBody(req);
+            if (!link?.trim()) return json(res, 400, { error: "Thiếu link nhóm" });
+            const api = await getApi();
+            await api.joinGroupLink(link.trim());
+            return json(res, 200, { ok: true });
+        }
+
+        json(res, 404, { error: "Not found" });
+    } catch (e) {
+        if (isRateLimitError(e)) {
+            return json(res, 429, { error: "Zalo đang giới hạn tốc độ (429). Vui lòng đợi 15–30 giây rồi thử lại." });
+        }
+        json(res, 500, { error: e.message || String(e) });
+    }
+});
+
+server.listen(PORT, "127.0.0.1", () => {
+    console.log(`Zalo Tool Web UI dang chay tai: http://localhost:${PORT}`);
+});

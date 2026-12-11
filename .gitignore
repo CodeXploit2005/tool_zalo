@@ -1,0 +1,12 @@
+node_modules/
+dashboard/node_modules/
+dashboard/.next/
+session.json
+sessions/
+active_account.txt
+qr.png
+uploads/
+*.csv
+.env*
+.DS_Store
+dashboard/tsconfig.tsbuildinfo

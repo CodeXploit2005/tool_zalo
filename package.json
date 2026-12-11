@@ -1,0 +1,16 @@
+{
+  "name": "zalo-keo-mem",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "CLI quan ly & keo mem Zalo (group scan, dump member, bulk invite) tren zca-js",
+  "bin": { "zalo-tool": "./zalo-tool.mjs" },
+  "scripts": {
+    "ui": "node web-ui.mjs",
+    "dev:ui": "npm --prefix dashboard run dev",
+    "build:ui": "npm --prefix dashboard run build"
+  },
+  "dependencies": {
+    "zca-js": "^2.4.0"
+  }
+}

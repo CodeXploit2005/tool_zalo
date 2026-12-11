@@ -1,0 +1,418 @@
+"use client";
+
+import React, { useMemo, useState } from "react";
+import {
+  Search,
+  Download,
+  ShieldCheck,
+  Phone,
+  Radio,
+  UserPlus,
+  Send,
+  Users,
+  Crown,
+  MessageSquare,
+  ChevronLeft,
+  ChevronRight,
+  StopCircle,
+} from "lucide-react";
+import { MultiScanStatus, RealtimeStatus, ZaloGroup, ZaloMember } from "@/types/zalo";
+import { Card } from "@/components/ui/Card";
+import { Button } from "@/components/ui/Button";
+import { Badge } from "@/components/ui/Badge";
+import { Avatar } from "@/components/ui/Avatar";
+import { SearchableGroupSelect } from "@/components/ui/SearchableGroupSelect";
+import { Select } from "@/components/ui/Select";
+import { TableSkeleton } from "@/components/ui/Skeleton";
+import { EmptyState } from "@/components/ui/EmptyState";
+import { downloadCsv, maskString } from "@/lib/utils";
+
+export function MembersView({
+  groups,
+  members,
+  loading,
+  maskSensitive,
+  selectedGrid,
+  onSelectGrid,
+  scanMeta,
+  multiScan,
+  realtime,
+  selectedIds,
+  onToggleSelect,
+  onSelectMany,
+  onClearSelect,
+  onScanGroup,
+  onStopMultiScan,
+  onLookupPhone,
+  onToggleRealtime,
+  onImportRealtime,
+  onAction,
+}: {
+  groups: ZaloGroup[];
+  members: ZaloMember[];
+  loading: boolean;
+  maskSensitive: boolean;
+  selectedGrid: string;
+  onSelectGrid: (grid: string) => void;
+  scanMeta: { groupName: string; totalMember: number; isHidden: boolean; scannedFromChat: number } | null;
+  multiScan: MultiScanStatus;
+  realtime: RealtimeStatus;
+  selectedIds: Set<string>;
+  onToggleSelect: (uid: string) => void;
+  onSelectMany: (uids: string[], checked: boolean) => void;
+  onClearSelect: () => void;
+  onScanGroup: (grid: string, opts: { detail: boolean; chat: boolean; pages: number }) => void;
+  onStopMultiScan: () => void;
+  onLookupPhone: (phone: string) => Promise<void>;
+  onToggleRealtime: () => void;
+  onImportRealtime: () => void;
+  onAction: (action: "invite" | "addfriend" | "send" | "create", uids: string[]) => void;
+}) {
+  const [detail, setDetail] = useState(true);
+  const [scanChat, setScanChat] = useState(true);
+  const [pages, setPages] = useState(0);
+  const [phoneInput, setPhoneInput] = useState("");
+  const [lookingUp, setLookingUp] = useState(false);
+  const [search, setSearch] = useState("");
+  const [roleFilter, setRoleFilter] = useState<"all" | "no_admin" | "chat_only" | "board_only" | "link_only">("all");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(15);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return members.filter((m) => {
+      if (roleFilter === "no_admin" && m.isAdmin) return false;
+      if (roleFilter === "chat_only" && !m.fromChat) return false;
+      if (roleFilter === "board_only" && !m.fromBoard) return false;
+      if (roleFilter === "link_only" && !m.fromLink) return false;
+      return (
+        !q ||
+        (m.name || "").toLowerCase().includes(q) ||
+        (m.zaloName || "").toLowerCase().includes(q) ||
+        (m.groupName || "").toLowerCase().includes(q) ||
+        m.uid.includes(q)
+      );
+    });
+  }, [members, search, roleFilter]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const paginated = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const allPageChecked = paginated.length > 0 && paginated.every((m) => selectedIds.has(m.uid));
+
+  const handleLookup = async () => {
+    if (!phoneInput.trim()) return;
+    setLookingUp(true);
+    try {
+      await onLookupPhone(phoneInput.trim());
+      setPhoneInput("");
+    } finally {
+      setLookingUp(false);
+    }
+  };
+
+  const handleExport = () => {
+    downloadCsv(
+      "members.csv",
+      ["uid", "name", "zalo_name", "group_name", "is_admin", "from_chat", "avatar"],
+      filtered.map((m) => [m.uid, m.name, m.zaloName, m.groupName || "", m.isAdmin ? 1 : 0, m.fromChat ? 1 : 0, m.avatar || ""])
+    );
+  };
+
+  return (
+    <div className="space-y-4 animate-page">
+      {/* Top Controls Card */}
+      <Card className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-[var(--text-primary)]">Thành viên được cấp quyền & Tra cứu</h2>
+            <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+              Chỉ hiển thị thành viên trong các nhóm bạn có quyền truy cập và kết quả tra cứu hợp lệ
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button
+              variant={realtime.active ? "danger" : "warning"}
+              size="sm"
+              onClick={onToggleRealtime}
+              icon={<Radio className="w-3.5 h-3.5" />}
+            >
+              {realtime.active ? "Tắt Realtime" : "Bắt mem Realtime"}
+            </Button>
+            <Button variant="secondary" size="sm" onClick={onImportRealtime} disabled={realtime.count === 0}>
+              Nạp {realtime.count} UID Realtime
+            </Button>
+          </div>
+        </div>
+
+        {/* Group Scan Bar */}
+        <div className="flex flex-wrap items-center gap-2.5">
+          <SearchableGroupSelect
+            groups={groups}
+            value={selectedGrid}
+            onChange={onSelectGrid}
+            placeholder="Tìm & chọn nhóm cần quét thành viên..."
+            className="w-full sm:w-auto sm:flex-1 min-w-[220px]"
+          />
+
+          <Select
+            value={pages}
+            onChange={(val) => setPages(val)}
+            className="w-full sm:w-auto min-w-[195px]"
+            options={[
+              { value: 0, label: "Mặc định: Quét hết lịch sử" },
+              { value: 150, label: "Sâu: 150 trang (~7.500 tin)" },
+              { value: 50, label: "Nhanh: 50 trang" },
+              { value: 15, label: "Rất nhanh: 15 trang" },
+            ]}
+          />
+
+          <label className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)] px-2 cursor-pointer">
+            <input type="checkbox" checked={detail} onChange={(e) => setDetail(e.target.checked)} className="w-4 h-4 rounded accent-blue-600" />
+            Avatar & tên chi tiết
+          </label>
+
+          <label className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)] px-2 cursor-pointer">
+            <input type="checkbox" checked={scanChat} onChange={(e) => setScanChat(e.target.checked)} className="w-4 h-4 rounded accent-blue-600" />
+            Quét từ lịch sử chat
+          </label>
+
+          <Button
+            size="sm"
+            loading={loading}
+            disabled={!selectedGrid}
+            onClick={() => onScanGroup(selectedGrid, { detail, chat: scanChat, pages })}
+          >
+            Quét nhóm
+          </Button>
+        </div>
+
+        {/* Phone Lookup Bar */}
+        <div className="flex flex-wrap items-center gap-2.5 pt-3 border-t border-[var(--border)]">
+          <div className="relative flex-1 min-w-[220px] max-w-sm">
+            <Phone className="w-3.5 h-3.5 text-[var(--text-secondary)] absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={phoneInput}
+              onChange={(e) => setPhoneInput(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && handleLookup()}
+              placeholder="Tra cứu nhanh bằng số điện thoại..."
+              className="saas-input w-full pl-9 pr-3 py-2 text-xs"
+            />
+          </div>
+          <Button variant="secondary" size="sm" loading={lookingUp} onClick={handleLookup}>
+            Tra cứu & Thêm vào bảng
+          </Button>
+          {realtime.error ? <span className="text-xs text-red-400">{realtime.error}</span> : null}
+        </div>
+
+        {/* Multi-scan Progress */}
+        {multiScan.running ? (
+          <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 space-y-2">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-medium text-amber-400">
+                Đang quét gộp {multiScan.doneGroups}/{multiScan.totalGroups} nhóm ({multiScan.currentGroup}) — {multiScan.totalUnique} UID duy nhất
+              </span>
+              <Button variant="danger" size="sm" onClick={onStopMultiScan} icon={<StopCircle className="w-3.5 h-3.5" />}>
+                Dừng
+              </Button>
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-[var(--bg)] overflow-hidden">
+              <div
+                className="h-full bg-amber-500 transition-all duration-300"
+                style={{
+                  width: `${multiScan.totalGroups ? Math.round(((multiScan.doneGroups || 0) / multiScan.totalGroups) * 100) : 0}%`,
+                }}
+              />
+            </div>
+          </div>
+        ) : null}
+      </Card>
+
+      {/* Members Table Card */}
+      <Card className="p-0 overflow-hidden">
+        <div className="p-5 border-b border-[var(--border)] space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5 flex-1">
+              <div className="relative flex-1 min-w-[200px] max-w-xs">
+                <Search className="w-4 h-4 text-[var(--text-secondary)] absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => {
+                    setSearch(e.target.value);
+                    setPage(1);
+                  }}
+                  placeholder="Lọc thành viên theo tên, UID..."
+                  className="saas-input w-full pl-9 pr-3 py-2 text-xs"
+                />
+              </div>
+
+              <Select
+                value={roleFilter}
+                onChange={(val) => {
+                  setRoleFilter(val);
+                  setPage(1);
+                }}
+                className="w-full sm:w-auto min-w-[205px]"
+                options={[
+                  { value: "all", label: "Hiển thị tất cả" },
+                  { value: "no_admin", label: "Bỏ Admin (chỉ lấy thành viên)" },
+                  { value: "chat_only", label: "Từ lịch sử chat / hệ thống" },
+                  { value: "board_only", label: "Từ Bảng tin / Bình chọn" },
+                  { value: "link_only", label: "Từ Link mời nhóm" },
+                ]}
+              />
+
+              {scanMeta ? (
+                <span className="text-xs text-[var(--text-secondary)]">
+                  {scanMeta.groupName}: {members.length}/{scanMeta.totalMember}
+                  {scanMeta.scannedFromChat > 0 ? ` (từ chat: ${scanMeta.scannedFromChat})` : ""}
+                </span>
+              ) : null}
+            </div>
+
+            <Button variant="secondary" size="sm" onClick={handleExport} disabled={filtered.length === 0} icon={<Download className="w-3.5 h-3.5" />}>
+              Xuất CSV
+            </Button>
+          </div>
+
+          {selectedIds.size > 0 ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-blue-600/10 border border-blue-500/25 animate-page">
+              <span className="text-xs font-medium text-[var(--text-primary)]">
+                Đã chọn <b className="text-blue-500">{selectedIds.size}</b> thành viên
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button size="sm" variant="success" onClick={() => onAction("invite", [...selectedIds])} icon={<UserPlus className="w-3.5 h-3.5" />}>
+                  Mời vào nhóm
+                </Button>
+                <Button size="sm" variant="warning" onClick={() => onAction("addfriend", [...selectedIds])}>
+                  Gửi kết bạn
+                </Button>
+                <Button size="sm" variant="primary" onClick={() => onAction("send", [...selectedIds])} icon={<Send className="w-3.5 h-3.5" />}>
+                  Gửi tin nhắn
+                </Button>
+                <Button size="sm" variant="secondary" onClick={() => onAction("create", [...selectedIds])} icon={<Users className="w-3.5 h-3.5" />}>
+                  Tạo nhóm mới
+                </Button>
+                <Button size="sm" variant="ghost" onClick={onClearSelect}>
+                  Bỏ chọn
+                </Button>
+              </div>
+            </div>
+          ) : null}
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-[var(--border)] bg-[var(--card-elevated)]/60 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                <th className="py-3 px-4 w-10">
+                  <input
+                    type="checkbox"
+                    checked={allPageChecked}
+                    onChange={(e) => onSelectMany(paginated.map((m) => m.uid), e.target.checked)}
+                    className="w-4 h-4 rounded accent-blue-600 cursor-pointer"
+                  />
+                </th>
+                <th className="py-3 px-3">Thành viên</th>
+                <th className="py-3 px-3">Nhóm nguồn</th>
+                <th className="py-3 px-4">Vai trò & Nguồn</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border)] text-xs">
+              {loading && members.length === 0 ? (
+                <TableSkeleton rows={6} cols={4} />
+              ) : paginated.length === 0 ? (
+                <tr>
+                  <td colSpan={4}>
+                    <EmptyState
+                      icon={<ShieldCheck className="w-6 h-6" />}
+                      title="Chưa có dữ liệu thành viên"
+                      description="Chọn một nhóm ở trên và bấm Quét nhóm, hoặc chọn nhiều nhóm từ mục Quản lý nhóm để quét gộp."
+                    />
+                  </td>
+                </tr>
+              ) : (
+                paginated.map((m) => {
+                  const checked = selectedIds.has(m.uid);
+                  return (
+                    <tr
+                      key={m.uid}
+                      className={`transition-colors hover:bg-[var(--card-elevated)]/50 ${checked ? "bg-blue-600/5" : ""}`}
+                    >
+                      <td className="py-3 px-4">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => onToggleSelect(m.uid)}
+                          className="w-4 h-4 rounded accent-blue-600 cursor-pointer"
+                        />
+                      </td>
+                      <td className="py-3 px-3">
+                        <div className="flex items-center gap-3">
+                          <Avatar src={m.avatar} name={m.name || m.zaloName} size="md" />
+                          <div>
+                            <p className="font-semibold text-[var(--text-primary)]">{m.name || m.zaloName || "Người dùng Zalo"}</p>
+                            <p className="text-[11px] text-[var(--text-secondary)] font-mono select-all">
+                              {m.uid}
+                            </p>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 text-[var(--text-secondary)]">{m.groupName || "—"}</td>
+                      <td className="py-3 px-4">
+                        {m.isAdmin ? (
+                          <Badge variant="success">
+                            <Crown className="w-3 h-3" /> Quản trị viên
+                          </Badge>
+                        ) : m.fromBoard ? (
+                          <Badge variant="info">Bảng tin / Poll</Badge>
+                        ) : m.fromLink ? (
+                          <Badge variant="info">Link mời nhóm</Badge>
+                        ) : m.fromChat ? (
+                          <Badge variant="warning">
+                            <MessageSquare className="w-3 h-3" /> Từ lịch sử chat
+                          </Badge>
+                        ) : (
+                          <Badge>Thành viên</Badge>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="px-5 py-3.5 border-t border-[var(--border)] flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--text-secondary)]">
+          <div className="flex items-center gap-2">
+            <span>Hiển thị</span>
+            <select
+              value={pageSize}
+              onChange={(e) => {
+                setPageSize(Number(e.target.value));
+                setPage(1);
+              }}
+              className="saas-input px-2 py-1 text-xs"
+            >
+              <option value={15}>15</option>
+              <option value={30}>30</option>
+              <option value={50}>50</option>
+              <option value={100}>100</option>
+            </select>
+            <span>dòng • Tổng {filtered.length} thành viên</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Button variant="secondary" size="sm" disabled={safePage <= 1} onClick={() => setPage((p) => p - 1)} icon={<ChevronLeft className="w-3.5 h-3.5" />} />
+            <span className="px-2.5 font-medium text-[var(--text-primary)]">
+              Trang {safePage} / {totalPages}
+            </span>
+            <Button variant="secondary" size="sm" disabled={safePage >= totalPages} onClick={() => setPage((p) => p + 1)} icon={<ChevronRight className="w-3.5 h-3.5" />} />
+          </div>
+        </div>
+      </Card>
+    </div>
+  );
+}
