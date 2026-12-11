@@ -1,0 +1,23 @@
+{
+  "checkedAt": "2026-12-11T19:36:44.833Z",
+  "browser": "Chrome/158.0.8127.108",
+  "transport": "CDP pipe, dedicated profile",
+  "extensionRequired": false,
+  "publicWebLoaded": true,
+  "url": "https://id.zalo.me/account?continue=https%3A%2F%2Fchat.zalo.me%2F",
+  "title": "Đăng nhập tài khoản Zalo",
+  "loggedIn": false,
+  "loginRequired": true,
+  "cache": {},
+  "extraction": null,
+  "openPages": [
+    {
+      "url": "about:blank",
+      "title": "about:blank"
+    },
+    {
+      "url": "https://id.zalo.me/account?continue=https%3A%2F%2Fchat.zalo.me%2F",
+      "title": "Đăng nhập tài khoản Zalo"
+    }
+  ]
+}

@@ -47,7 +47,7 @@ export function Modal({
 
   return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm !m-0">
-      <div className="saas-card w-full max-w-md overflow-hidden border border-[var(--border-strong)] animate-page">
+      <div className="saas-card w-full max-w-md max-h-[90dvh] overflow-y-auto border border-[var(--border-strong)] animate-page">
         <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-[var(--border)]">
           <div>
             <h3 className="text-base font-semibold text-[var(--text-primary)]">{title}</h3>

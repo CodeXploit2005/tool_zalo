@@ -1,8 +1,9 @@
 "use client";
 
 import React, { useEffect, useMemo, useState } from "react";
-import { History, PlusCircle, Link2, CheckCircle2, AlertTriangle, XCircle, Info, StopCircle } from "lucide-react";
+import { History, PlusCircle, Link2, StopCircle } from "lucide-react";
 import { ActivityEntry, JobStatus } from "@/types/zalo";
+import { StatusIcon } from "@/components/ui/StatusIcon";
 import { Card } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
 import { EmptyState } from "@/components/ui/EmptyState";
@@ -44,13 +45,6 @@ export function LogsView({
         .filter((s) => s && (s.includes("zalo.me/g/") || s.startsWith("http"))).length,
     [joinLinksText]
   );
-
-  const iconMap = {
-    success: <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />,
-    warning: <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />,
-    error: <XCircle className="w-4 h-4 text-red-500 shrink-0" />,
-    info: <Info className="w-4 h-4 text-blue-500 shrink-0" />,
-  };
 
   const handleCreate = async () => {
     if (!groupName.trim() || !createIdsText.trim()) return;
@@ -170,7 +164,7 @@ export function LogsView({
                 key={a.id}
                 className="flex items-start gap-3 p-3 rounded-xl bg-[var(--card-elevated)]/60 border border-[var(--border)]"
               >
-                <div className="mt-0.5">{iconMap[a.status]}</div>
+                <div className="mt-0.5"><StatusIcon status={a.status} /></div>
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center justify-between gap-2">
                     <p className="text-xs font-semibold text-[var(--text-primary)]">{a.title}</p>

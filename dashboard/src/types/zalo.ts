@@ -44,6 +44,7 @@ export interface ZaloGroup {
   avatar: string;
   isHidden: boolean;
   isReadOnly?: boolean;
+  hasImportedReactions?: boolean;
   isAdmin: boolean;
   link: string;
   ownerUid?: string;
@@ -66,6 +67,10 @@ export interface ZaloMember {
   zaloName: string;
   isAdmin: boolean;
   fromChat: boolean;
+  fromReaction?: boolean;
+  reactionSource?: string;
+  reactionMessageIds?: string[];
+  groupId?: string;
   fromBoard?: boolean;
   fromLink?: boolean;
   groupName?: string;

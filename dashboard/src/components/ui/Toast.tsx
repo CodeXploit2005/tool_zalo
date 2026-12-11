@@ -1,7 +1,8 @@
 "use client";
 
 import React, { createContext, useCallback, useContext, useState } from "react";
-import { CheckCircle2, AlertTriangle, XCircle, Info, X } from "lucide-react";
+import { X } from "lucide-react";
+import { StatusIcon } from "./StatusIcon";
 
 type ToastType = "success" | "error" | "warning" | "info";
 
@@ -30,12 +31,6 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     }, 3600);
   }, []);
 
-  const iconMap: Record<ToastType, React.ReactNode> = {
-    success: <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />,
-    error: <XCircle className="w-4 h-4 text-red-500 shrink-0" />,
-    warning: <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />,
-    info: <Info className="w-4 h-4 text-blue-500 shrink-0" />,
-  };
 
   return (
     <ToastContext.Provider value={{ toast }}>
@@ -46,7 +41,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
             key={t.id}
             className="pointer-events-auto saas-card px-4 py-3 flex items-center gap-3 border border-[var(--border-strong)] animate-page"
           >
-            {iconMap[t.type]}
+            <StatusIcon status={t.type} />
             <span className="text-xs font-medium text-[var(--text-primary)] flex-1">{t.message}</span>
             <button
               onClick={() => setItems((prev) => prev.filter((i) => i.id !== t.id))}

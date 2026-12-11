@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Zalo Web → Zalo Tool",
+  "version": "1.0.0",
+  "description": "Đọc UID cảm xúc đang lưu trong tài khoản Zalo Web và chuyển về Zalo Tool trên máy này.",
+  "permissions": ["storage", "activeTab"],
+  "host_permissions": ["http://127.0.0.1:3456/*"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": { "default_popup": "popup.html", "default_title": "Lấy dữ liệu cảm xúc Zalo Web" },
+  "content_scripts": [{ "matches": ["https://chat.zalo.me/*"], "js": ["content.js"], "run_at": "document_idle" }],
+  "web_accessible_resources": [{ "resources": ["exporter.mjs"], "matches": ["https://chat.zalo.me/*"] }]
+}

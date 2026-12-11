@@ -14,6 +14,7 @@ import {
   Clock,
 } from "lucide-react";
 import { ZaloAccount } from "@/types/zalo";
+import { StatusIcon } from "@/components/ui/StatusIcon";
 import { Card, KpiCard } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
 import { Badge } from "@/components/ui/Badge";
@@ -202,7 +203,7 @@ export function AccountsView({
                             </Badge>
                           ) : null}
                           {acc.live === true ? (
-                            <Badge variant="success">Live</Badge>
+                            <Badge variant="success"><StatusIcon status="success" className="w-3 h-3" /> Live</Badge>
                           ) : acc.live === false ? (
                             <Badge variant="danger">{acc.checkError || "Hết hạn"}</Badge>
                           ) : !isActive ? (

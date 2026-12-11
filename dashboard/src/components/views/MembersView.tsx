@@ -1,9 +1,10 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import {
   Search,
   Download,
+  Upload,
   ShieldCheck,
   Phone,
   Radio,
@@ -15,8 +16,10 @@ import {
   ChevronLeft,
   ChevronRight,
   StopCircle,
+  Smartphone,
 } from "lucide-react";
 import { MultiScanStatus, RealtimeStatus, ZaloGroup, ZaloMember } from "@/types/zalo";
+import { StatusIcon } from "@/components/ui/StatusIcon";
 import { Card } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
 import { Badge } from "@/components/ui/Badge";
@@ -46,6 +49,13 @@ export function MembersView({
   onLookupPhone,
   onToggleRealtime,
   onImportRealtime,
+  onImportWebReactions,
+  onConnectWeb,
+  onLoadProfiles,
+  onSyncPhone,
+  syncPhoneRunning,
+  syncPhoneMessage,
+  syncPhoneCompleted,
   onAction,
 }: {
   groups: ZaloGroup[];
@@ -54,7 +64,7 @@ export function MembersView({
   maskSensitive: boolean;
   selectedGrid: string;
   onSelectGrid: (grid: string) => void;
-  scanMeta: { groupName: string; totalMember: number; isHidden: boolean; scannedFromChat: number } | null;
+  scanMeta: { groupName: string; totalMember: number; isHidden: boolean; scannedFromChat: number; warnings?: string[]; notices?: string[]; chatMessages?: number; chatPages?: number; scannedFromReactions?: number } | null;
   multiScan: MultiScanStatus;
   realtime: RealtimeStatus;
   selectedIds: Set<string>;
@@ -66,15 +76,25 @@ export function MembersView({
   onLookupPhone: (phone: string) => Promise<void>;
   onToggleRealtime: () => void;
   onImportRealtime: () => void;
+  onImportWebReactions: (records: string) => Promise<void>;
+  onConnectWeb: () => void;
+  onLoadProfiles: () => void;
+  onSyncPhone: () => void;
+  syncPhoneRunning: boolean;
+  syncPhoneMessage: string;
+  syncPhoneCompleted: boolean;
   onAction: (action: "invite" | "addfriend" | "send" | "create", uids: string[]) => void;
 }) {
+  const importInput = useRef<HTMLInputElement>(null);
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState("");
   const [detail, setDetail] = useState(true);
   const [scanChat, setScanChat] = useState(true);
   const [pages, setPages] = useState(0);
   const [phoneInput, setPhoneInput] = useState("");
   const [lookingUp, setLookingUp] = useState(false);
   const [search, setSearch] = useState("");
-  const [roleFilter, setRoleFilter] = useState<"all" | "no_admin" | "chat_only" | "board_only" | "link_only">("all");
+  const [roleFilter, setRoleFilter] = useState<"all" | "no_admin" | "chat_only" | "reaction_only" | "board_only" | "link_only">("all");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(15);
 
@@ -82,6 +102,7 @@ export function MembersView({
     const byRole = members.filter((m) => {
       if (roleFilter === "no_admin" && m.isAdmin) return false;
       if (roleFilter === "chat_only" && !m.fromChat) return false;
+      if (roleFilter === "reaction_only" && !m.fromReaction) return false;
       if (roleFilter === "board_only" && !m.fromBoard) return false;
       if (roleFilter === "link_only" && !m.fromLink) return false;
       return true;
@@ -113,8 +134,8 @@ export function MembersView({
   const handleExport = () => {
     downloadCsv(
       "members.csv",
-      ["uid", "name", "zalo_name", "group_name", "is_admin", "from_chat", "avatar"],
-      filtered.map((m) => [m.uid, m.name, m.zaloName, m.groupName || "", m.isAdmin ? 1 : 0, m.fromChat ? 1 : 0, m.avatar || ""])
+      ["uid", "name", "zalo_name", "group_name", "is_admin", "from_chat", "from_reaction", "avatar"],
+      filtered.map((m) => [m.uid, m.name, m.zaloName, m.groupName || "", m.isAdmin ? 1 : 0, m.fromChat ? 1 : 0, m.fromReaction ? 1 : 0, m.avatar || ""])
     );
   };
 
@@ -129,7 +150,31 @@ export function MembersView({
               Chỉ hiển thị thành viên trong các nhóm bạn có quyền truy cập và kết quả tra cứu hợp lệ
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="secondary" onClick={onLoadProfiles} disabled={loading || !members.length}>Tải tên & ảnh đại diện</Button>
+          <Button variant="secondary" onClick={onConnectWeb}>Kết nối Zalo Web</Button>
+          <input ref={importInput} type="file" accept=".json,.txt,application/json" className="hidden" onChange={async (event) => {
+              const file = event.target.files?.[0];
+              if (!file) return;
+              setImportError(""); setImporting(true);
+              try {
+                if (file.size > 10 * 1024 * 1024) throw new Error("Tệp tối đa 10 MB.");
+                await onImportWebReactions(await file.text());
+              } catch (error) { setImportError((error as Error).message); }
+              finally { setImporting(false); event.target.value = ""; }
+            }} />
+            <Button variant="secondary" size="sm" disabled={!selectedGrid} loading={importing} onClick={() => importInput.current?.click()} icon={<Upload className="w-3.5 h-3.5" />}>
+              Nhập cảm xúc Zalo Web
+            </Button>
+            <Button
+              variant={syncPhoneCompleted ? "success" : "secondary"}
+              size="sm"
+              loading={syncPhoneRunning}
+              onClick={onSyncPhone}
+              icon={syncPhoneCompleted ? <StatusIcon status="success" className="text-white w-3.5 h-3.5" /> : <Smartphone className="w-3.5 h-3.5" />}
+            >
+              {syncPhoneRunning ? "Đang đồng bộ..." : syncPhoneCompleted ? "Đã đồng bộ ĐT · Đồng bộ lại" : "Đồng bộ ĐT (30 ngày)"}
+            </Button>
             <Button
               variant={realtime.active ? "danger" : "warning"}
               size="sm"
@@ -143,6 +188,14 @@ export function MembersView({
             </Button>
           </div>
         </div>
+
+        {importError ? <p role="alert" className="text-xs text-red-400">{importError}</p> : null}
+        {syncPhoneMessage ? (
+          <div className={`px-3.5 py-2.5 rounded-xl border text-xs flex items-start gap-2 ${syncPhoneCompleted ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-400" : "bg-blue-600/10 border-blue-500/25 text-blue-400"}`}>
+            <StatusIcon status={syncPhoneCompleted ? "success" : "info"} />
+            <span>{syncPhoneMessage}</span>
+          </div>
+        ) : null}
 
         {/* Group Scan Bar */}
         <div className="flex flex-wrap items-center gap-2.5">
@@ -159,7 +212,7 @@ export function MembersView({
             onChange={(val) => setPages(val)}
             className="w-full sm:w-auto min-w-[195px]"
             options={[
-              { value: 0, label: "Mặc định: Quét hết lịch sử" },
+              { value: 0, label: "Tối đa: 1.000 trang có thể truy cập" },
               { value: 150, label: "Sâu: 150 trang (~7.500 tin)" },
               { value: 50, label: "Nhanh: 50 trang" },
               { value: 15, label: "Rất nhanh: 15 trang" },
@@ -173,7 +226,7 @@ export function MembersView({
 
           <label className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)] px-2 cursor-pointer">
             <input type="checkbox" checked={scanChat} onChange={(e) => setScanChat(e.target.checked)} className="w-4 h-4 rounded accent-blue-600" />
-            Quét từ lịch sử chat
+            Đọc tin nhắn, sticker & cảm xúc đã nhận
           </label>
 
           <Button
@@ -185,6 +238,21 @@ export function MembersView({
             Quét nhóm
           </Button>
         </div>
+
+        {scanMeta?.notices?.length ? (
+          <div role="status" className="px-3.5 py-2.5 rounded-xl bg-blue-600/10 border border-blue-500/25 text-xs text-blue-400 space-y-1">
+            {scanMeta.notices.map((notice) => <p key={notice}>{notice}</p>)}
+          </div>
+        ) : null}
+        {scanMeta?.warnings?.length ? (
+          <div role="status" className="px-3.5 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-400 space-y-1">
+            {scanMeta.warnings.map((warning) => <p key={warning}>{warning}</p>)}
+          </div>
+        ) : null}
+        <p className="text-xs text-[var(--text-secondary)]">
+          Tin nhắn cũ trên điện thoại cần được đồng bộ vào phiên này. Tim/like chỉ có UID khi Zalo trả sự kiện cảm xúc;
+          số lượt thả cảm xúc không cho biết danh tính. Người từng tương tác có thể đã rời nhóm.
+        </p>
 
         {/* Phone Lookup Bar */}
         <div className="flex flex-wrap items-center gap-2.5 pt-3 border-t border-[var(--border)]">
@@ -258,6 +326,7 @@ export function MembersView({
                   { value: "all", label: "Hiển thị tất cả" },
                   { value: "no_admin", label: "Bỏ Admin (chỉ lấy thành viên)" },
                   { value: "chat_only", label: "Từ lịch sử chat / hệ thống" },
+                  { value: "reaction_only", label: "Người thả cảm xúc đã nhận" },
                   { value: "board_only", label: "Từ Bảng tin / Bình chọn" },
                   { value: "link_only", label: "Từ Link mời nhóm" },
                 ]}
@@ -267,6 +336,8 @@ export function MembersView({
                 <span className="text-xs text-[var(--text-secondary)]">
                   {scanMeta.groupName}: {members.length}/{scanMeta.totalMember}
                   {scanMeta.scannedFromChat > 0 ? ` (từ chat: ${scanMeta.scannedFromChat})` : ""}
+                  {scanMeta.scannedFromReactions !== undefined ? ` • UID cảm xúc: ${scanMeta.scannedFromReactions}` : ""}
+                  {scanMeta.chatMessages !== undefined ? ` • Cloud: ${scanMeta.chatMessages} tin / ${scanMeta.chatPages || 0} trang` : ""}
                 </span>
               ) : null}
             </div>
@@ -315,8 +386,8 @@ export function MembersView({
                   />
                 </th>
                 <th className="py-3 px-3">Thành viên</th>
-                <th className="py-3 px-3">Nhóm nguồn</th>
-                <th className="py-3 px-4">Vai trò & Nguồn</th>
+                <th className="hidden sm:table-cell py-3 px-3">Nhóm nguồn</th>
+                <th className="hidden sm:table-cell py-3 px-4">Vai trò & Nguồn</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border)] text-xs">
@@ -352,19 +423,23 @@ export function MembersView({
                         <div className="flex items-center gap-3">
                           <Avatar src={m.avatar} name={m.name || m.zaloName} size="md" />
                           <div>
-                            <p className="font-semibold text-[var(--text-primary)]">{m.name || m.zaloName || "Người dùng Zalo"}</p>
-                            <p className="text-[11px] text-[var(--text-secondary)] font-mono select-all">
+                            <p className="font-semibold text-[var(--text-primary)]">{m.name || m.zaloName || "Chưa tải được hồ sơ"}</p>
+                            <p className="text-[11px] text-[var(--text-secondary)] font-mono select-all break-all">
                               {m.uid}
                             </p>
+                            <p className="sm:hidden mt-1 text-[11px] text-[var(--text-secondary)] break-words">{m.groupName || ""}</p>
+                            <p className="sm:hidden mt-1 text-[11px] text-blue-400">{m.isAdmin ? "Quản trị viên" : m.fromReaction ? "Có UID từ cảm xúc" : m.fromChat ? "Có UID từ tin nhắn" : "Thành viên"}</p>
                           </div>
                         </div>
                       </td>
-                      <td className="py-3 px-3 text-[var(--text-secondary)]">{m.groupName || "—"}</td>
-                      <td className="py-3 px-4">
+                      <td className="hidden sm:table-cell py-3 px-3 text-[var(--text-secondary)]">{m.groupName || "—"}</td>
+                      <td className="hidden sm:table-cell py-3 px-4">
                         {m.isAdmin ? (
                           <Badge variant="success">
                             <Crown className="w-3 h-3" /> Quản trị viên
                           </Badge>
+                        ) : m.fromReaction ? (
+                          <Badge variant="info">{m.reactionSource === "zalo_web" ? "Cảm xúc từ Zalo Web" : "Cảm xúc (tim / like / emoji)"}</Badge>
                         ) : m.fromBoard ? (
                           <Badge variant="info">Bảng tin / Poll</Badge>
                         ) : m.fromLink ? (
@@ -376,6 +451,7 @@ export function MembersView({
                         ) : (
                           <Badge>Thành viên</Badge>
                         )}
+                        {m.isAdmin && m.fromReaction ? <Badge variant="info">Cảm xúc</Badge> : null}
                       </td>
                     </tr>
                   );

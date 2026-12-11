@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><title>Zalo Web → Zalo Tool</title>
+<link rel="stylesheet" href="popup.css"></head><body>
+<h1>Zalo Web → Zalo Tool</h1>
+<p>Dữ liệu được đọc từ tài khoản đang đăng nhập trên tab Zalo Web và lưu vào đúng tài khoản trong tool.</p>
+<label for="code">Mã kết nối từ Zalo Tool</label><input id="code" type="password" autocomplete="off" placeholder="Dán mã kết nối">
+<label class="automatic"><input id="automatic" type="checkbox" checked> Tự nạp khi tài khoản hoặc dữ liệu cảm xúc thay đổi</label>
+<button id="save">Lưu kết nối</button><button id="capture">Lấy dữ liệu tài khoản này</button>
+<p id="status" role="status"></p>
+<small>Chỉ đọc UID cảm xúc đang lưu trên Web. Không đọc mật khẩu/cookie, không gửi tin nhắn. Dữ liệu cũ chưa được Web lưu có thể thiếu.</small>
+<script type="module" src="popup.js"></script></body></html>

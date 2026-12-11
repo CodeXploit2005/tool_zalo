@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { cn } from "@/lib/utils";
 
 export function Avatar({
@@ -15,6 +15,7 @@ export function Avatar({
   className?: string;
 }) {
   const [failed, setFailed] = useState(false);
+  useEffect(() => setFailed(false), [src]);
   const initial = (String(name || "?").trim()[0] || "?").toUpperCase();
   const sizeClass = {
     sm: "w-7 h-7 text-xs",

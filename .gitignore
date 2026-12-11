@@ -10,3 +10,10 @@ uploads/
 .env*
 .DS_Store
 dashboard/tsconfig.tsbuildinfo
+
+*-runtime.log
+*-runtime-error.log
+
+/research/zalo-web/
+
+/outputs/managed-web-login.png
