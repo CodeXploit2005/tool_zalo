@@ -94,14 +94,14 @@ export function AccountsView({
       {/* Main Accounts Table */}
       <Card className="p-0 overflow-hidden">
         <div className="p-5 border-b border-[var(--border)] space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
             <div>
               <h2 className="text-base font-semibold text-[var(--text-primary)]">Danh sách tài khoản Zalo</h2>
               <p className="text-xs text-[var(--text-secondary)] mt-0.5">
                 Quản lý nhiều tài khoản, kiểm tra trạng thái phiên và chuyển đổi nhanh
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="grid grid-cols-1 min-[380px]:grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full sm:w-auto">
               <Button
                 variant="secondary"
                 size="sm"
@@ -109,10 +109,17 @@ export function AccountsView({
                 loading={checking}
                 disabled={accounts.length === 0}
                 icon={<Activity className="w-3.5 h-3.5" />}
+                className="w-full sm:w-auto justify-center"
               >
-                Kiểm tra tất cả (Check Live)
+                Check Live tất cả
               </Button>
-              <Button variant="primary" size="sm" onClick={onAddQr} icon={<UserPlus className="w-3.5 h-3.5" />}>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={onAddQr}
+                icon={<UserPlus className="w-3.5 h-3.5" />}
+                className="w-full sm:w-auto justify-center"
+              >
                 Thêm tài khoản QR
               </Button>
             </div>

@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Send, UserPlus, StopCircle, Search, Sparkles, ShieldAlert, Paperclip, FileText, X } from "lucide-react";
+import { Send, UserPlus, StopCircle, Search, Sparkles, ShieldAlert, Paperclip, FileText, Video, X } from "lucide-react";
 import { JobStatus, SystemSettings, ZaloFriend, ZaloGroup, ZaloMember } from "@/types/zalo";
 import { Card } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
@@ -73,6 +73,7 @@ export function MessagingView({
   const [sendMsg, setSendMsg] = useState("");
   const [attachedFiles, setAttachedFiles] = useState<AttachedFileItem[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [fileError, setFileError] = useState("");
   const [sendDelay, setSendDelay] = useState(settings.defaultSendDelay);
   const [repeatCount, setRepeatCount] = useState(settings.defaultRepeatCount);
   const [maxTargets, setMaxTargets] = useState(settings.defaultMaxTargets);
@@ -295,19 +296,23 @@ export function MessagingView({
               className="saas-input w-full p-3 text-xs min-h-[140px]"
             />
 
-            {/* File / Image Attachments */}
+            {/* File / Image / Video Attachments */}
             <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <label className="text-xs font-medium text-[var(--text-secondary)]">Đính kèm Ảnh / Tệp (tùy chọn)</label>
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-medium text-[var(--text-secondary)]">Đính kèm Ảnh / Video / Tệp (tối đa 50MB)</label>
                 <input
                   ref={fileInputRef}
                   type="file"
                   multiple
                   className="hidden"
                   onChange={(e) => {
+                    setFileError("");
                     const list = Array.from(e.target.files || []);
                     list.forEach((file) => {
-                      if (file.size > 15 * 1024 * 1024) return;
+                      if (file.size > 50 * 1024 * 1024) {
+                        setFileError(`Tệp "${file.name}" (${Math.round(file.size / 1024 / 1024)}MB) vượt quá giới hạn 50MB.`);
+                        return;
+                      }
                       const reader = new FileReader();
                       reader.onload = () => {
                         setAttachedFiles((prev) => [
@@ -332,19 +337,26 @@ export function MessagingView({
                   onClick={() => fileInputRef.current?.click()}
                   icon={<Paperclip className="w-3.5 h-3.5" />}
                 >
-                  Chọn ảnh / tệp
+                  Chọn ảnh / video / tệp
                 </Button>
               </div>
+              {fileError ? (
+                <p className="text-[11px] text-rose-500 font-medium">{fileError}</p>
+              ) : null}
 
               {attachedFiles.length > 0 ? (
                 <div className="flex flex-wrap gap-2">
-                  {attachedFiles.map((f, idx) => (
+                  {attachedFiles.map((f, idx) => {
+                    const isVideo = f.type.startsWith("video/") || /\.(mp4|mov|webm|mkv|avi)$/i.test(f.name);
+                    return (
                     <div
                       key={`${f.name}-${idx}`}
                       className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-[var(--card-elevated)] border border-[var(--border)] text-xs"
                     >
                       {f.type.startsWith("image/") ? (
                         <img src={f.base64} alt={f.name} className="w-7 h-7 rounded-md object-cover shrink-0" />
+                      ) : isVideo ? (
+                        <Video className="w-4 h-4 text-purple-500 shrink-0" />
                       ) : (
                         <FileText className="w-4 h-4 text-blue-500 shrink-0" />
                       )}
@@ -360,7 +372,8 @@ export function MessagingView({
                         <X className="w-3.5 h-3.5" />
                       </button>
                     </div>
-                  ))}
+                  );
+                  })}
                 </div>
               ) : null}
             </div>

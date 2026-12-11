@@ -3,13 +3,12 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { fileURLToPath } from "node:url";
 import { Zalo, ThreadType, LoginQRCallbackEventType } from "zca-js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const SESSION_FILE = path.resolve(__dirname, "session.json");
-const SESSIONS_DIR = path.resolve(__dirname, "sessions");
-const ACTIVE_FILE = path.join(SESSIONS_DIR, "_active.txt");
+const SESSIONS_ROOT = path.resolve(__dirname, "sessions");
 const PORT = Number(process.env.PORT || 3456);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -22,45 +21,73 @@ const sleepJob = async (ms, job) => {
 };
 const rnd = (a, b) => Math.floor(a + Math.random() * (b - a));
 
-const apiPool = new Map();
-let activeUid = null;
-let loginState = { status: "idle", qrDataUrl: null, uid: null, error: null };
-let currentJob = null;
-let multiScanJob = null;
-let listenerActive = false;
-let listenerError = null;
-const realtimeMap = new Map();
+const workspaces = new Map();
+const wsStorage = new AsyncLocalStorage();
+
+function sanitizeWid(raw) {
+    const clean = String(raw || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
+    return clean.length >= 4 ? clean : "default";
+}
+
+function getWorkspace(wid) {
+    const id = sanitizeWid(wid);
+    let ws = workspaces.get(id);
+    if (!ws) {
+        const sessionsDir = path.join(SESSIONS_ROOT, id);
+        ws = {
+            id,
+            sessionsDir,
+            activeFile: path.join(sessionsDir, "_active.txt"),
+            apiPool: new Map(),
+            groupsCache: new Map(),
+            friendsCache: new Map(),
+            activeUid: null,
+            loginState: { status: "idle", qrDataUrl: null, uid: null, error: null },
+            currentJob: null,
+            multiScanJob: null,
+            listenerActive: false,
+            listenerError: null,
+            realtimeMap: new Map(),
+        };
+        workspaces.set(id, ws);
+    }
+    return ws;
+}
+
+function getWs() {
+    return wsStorage.getStore() || getWorkspace("default");
+}
+
+function wsMap(key) {
+    return new Proxy(new Map(), {
+        get(_, prop) {
+            const m = getWs()[key];
+            const val = Reflect.get(m, prop, m);
+            return typeof val === "function" ? val.bind(m) : val;
+        },
+    });
+}
+
+const apiPool = wsMap("apiPool");
+const realtimeMap = wsMap("realtimeMap");
 
 function ensureSessionsDir() {
-    if (!fs.existsSync(SESSIONS_DIR)) fs.mkdirSync(SESSIONS_DIR, { recursive: true });
-    // Migrate legacy session.json if present and sessions dir is empty
-    if (fs.existsSync(SESSION_FILE)) {
-        try {
-            const legacy = JSON.parse(fs.readFileSync(SESSION_FILE, "utf8"));
-            if (legacy?.uid) {
-                const target = path.join(SESSIONS_DIR, `${legacy.uid}.json`);
-                if (!fs.existsSync(target)) {
-                    fs.writeFileSync(target, JSON.stringify(legacy, null, 2));
-                }
-                if (!fs.existsSync(ACTIVE_FILE)) {
-                    fs.writeFileSync(ACTIVE_FILE, String(legacy.uid));
-                }
-            }
-        } catch { /* ignore */ }
-    }
-    if (!activeUid && fs.existsSync(ACTIVE_FILE)) {
-        const u = fs.readFileSync(ACTIVE_FILE, "utf8").trim();
-        if (u && fs.existsSync(path.join(SESSIONS_DIR, `${u}.json`))) activeUid = u;
+    const ws = getWs();
+    if (!fs.existsSync(ws.sessionsDir)) fs.mkdirSync(ws.sessionsDir, { recursive: true });
+    if (!ws.activeUid && fs.existsSync(ws.activeFile)) {
+        const u = fs.readFileSync(ws.activeFile, "utf8").trim();
+        if (u && fs.existsSync(path.join(ws.sessionsDir, `${u}.json`))) ws.activeUid = u;
     }
 }
 
 function listAccounts() {
+    const ws = getWs();
     ensureSessionsDir();
-    const files = fs.readdirSync(SESSIONS_DIR).filter((f) => f.endsWith(".json") && !f.startsWith("_"));
+    const files = fs.readdirSync(ws.sessionsDir).filter((f) => f.endsWith(".json") && !f.startsWith("_"));
     const out = [];
     for (const f of files) {
         try {
-            const d = JSON.parse(fs.readFileSync(path.join(SESSIONS_DIR, f), "utf8"));
+            const d = JSON.parse(fs.readFileSync(path.join(ws.sessionsDir, f), "utf8"));
             if (d?.uid) {
                 out.push({
                     uid: String(d.uid),
@@ -72,35 +99,36 @@ function listAccounts() {
             }
         } catch { /* ignore */ }
     }
-    if (!activeUid && out.length) {
-        activeUid = out[0].uid;
-        fs.writeFileSync(ACTIVE_FILE, activeUid);
+    if (!ws.activeUid && out.length) {
+        ws.activeUid = out[0].uid;
+        fs.writeFileSync(ws.activeFile, ws.activeUid);
     }
     return out;
 }
 
 function loadSession(uid = null) {
+    const ws = getWs();
     ensureSessionsDir();
-    const targetUid = uid || activeUid || listAccounts()[0]?.uid;
+    const targetUid = uid || ws.activeUid || listAccounts()[0]?.uid;
     if (!targetUid) return null;
-    const fp = path.join(SESSIONS_DIR, `${targetUid}.json`);
+    const fp = path.join(ws.sessionsDir, `${targetUid}.json`);
     if (!fs.existsSync(fp)) return null;
     return JSON.parse(fs.readFileSync(fp, "utf8"));
 }
 
 function saveAccountSession(sessionObj) {
+    const ws = getWs();
     ensureSessionsDir();
     const uid = String(sessionObj.uid);
-    fs.writeFileSync(path.join(SESSIONS_DIR, `${uid}.json`), JSON.stringify(sessionObj, null, 2));
-    fs.writeFileSync(SESSION_FILE, JSON.stringify(sessionObj, null, 2));
-    activeUid = uid;
-    fs.writeFileSync(ACTIVE_FILE, uid);
+    fs.writeFileSync(path.join(ws.sessionsDir, `${uid}.json`), JSON.stringify(sessionObj, null, 2));
+    ws.activeUid = uid;
+    fs.writeFileSync(ws.activeFile, uid);
     groupsCache.clear();
     friendsCache.clear();
 }
 
-const groupsCache = new Map();
-const friendsCache = new Map();
+const groupsCache = wsMap("groupsCache");
+const friendsCache = wsMap("friendsCache");
 const CACHE_TTL_MS = 45000;
 
 function isRateLimitError(err) {
@@ -123,13 +151,14 @@ async function withRetry429(fn, retries = 2, baseMs = 1500) {
 }
 
 function stopActiveListener() {
+    const ws = getWs();
     try {
-        if (activeUid && apiPool.has(activeUid) && listenerActive) {
-            apiPool.get(activeUid).listener.stop();
+        if (ws.activeUid && apiPool.has(ws.activeUid) && ws.listenerActive) {
+            apiPool.get(ws.activeUid).listener.stop();
         }
     } catch { /* ignore */ }
-    listenerActive = false;
-    listenerError = null;
+    ws.listenerActive = false;
+    ws.listenerError = null;
 }
 
 async function imageMetadataGetter(filePath) {
@@ -182,10 +211,11 @@ async function imageMetadataGetter(filePath) {
 }
 
 async function getApi(uid = null) {
+    const ws = getWs();
     const s = loadSession(uid);
     if (!s) throw new Error("Chưa đăng nhập tài khoản nào. Hãy bấm Đăng nhập QR.");
     const targetUid = String(s.uid);
-    activeUid = targetUid;
+    ws.activeUid = targetUid;
     if (apiPool.has(targetUid)) return apiPool.get(targetUid);
     const zalo = new Zalo({ selfListen: false, logging: false, imageMetadataGetter });
     const api = await zalo.login({
@@ -239,8 +269,8 @@ function readBody(req) {
         let data = "";
         req.on("data", (chunk) => {
             data += chunk;
-            if (data.length > 30e6) {
-                reject(new Error("Payload quá lớn (tối đa 20MB tệp)"));
+            if (data.length > 100e6) {
+                reject(new Error("Payload quá lớn (tối đa 50MB tệp/video)"));
                 req.destroy();
             }
         });
@@ -256,10 +286,11 @@ function readBody(req) {
 }
 
 function pushJobLog(msg) {
-    if (!currentJob) return;
+    const ws = getWs();
+    if (!ws.currentJob) return;
     const time = new Date().toLocaleTimeString("vi-VN", { hour12: false });
-    currentJob.logs.push(`[${time}] ${msg}`);
-    if (currentJob.logs.length > 500) currentJob.logs.shift();
+    ws.currentJob.logs.push(`[${time}] ${msg}`);
+    if (ws.currentJob.logs.length > 500) ws.currentJob.logs.shift();
 }
 
 function extractIdsFromMessage(m, chatSenders, baseIds) {
@@ -478,14 +509,15 @@ async function scanSingleGroupMembers(api, grid, { detail = true, scanChat = tru
 }
 
 async function startQrLogin() {
-    if (loginState.status === "waiting_qr" || loginState.status === "scanned") return;
-    loginState = { status: "waiting_qr", qrDataUrl: null, uid: null, error: null };
+    const ws = getWs();
+    if (ws.loginState.status === "waiting_qr" || ws.loginState.status === "scanned") return;
+    ws.loginState = { status: "waiting_qr", qrDataUrl: null, uid: null, error: null };
     stopActiveListener();
     realtimeMap.clear();
-    currentJob = null;
-    multiScanJob = null;
+    ws.currentJob = null;
+    ws.multiScanJob = null;
 
-    (async () => {
+    wsStorage.run(ws, async () => {
         try {
             const zalo = new Zalo({ selfListen: false, logging: false, imageMetadataGetter });
             let saved = null;
@@ -494,24 +526,20 @@ async function startQrLogin() {
                     case LoginQRCallbackEventType.QRCodeGenerated: {
                         const img = ev.data?.image || "";
                         const dataUrl = img.startsWith("data:") ? img : `data:image/png;base64,${img}`;
-                        loginState.qrDataUrl = dataUrl;
-                        loginState.status = "waiting_qr";
-                        try {
-                            const b64 = img.replace(/^data:image\/png;base64,/, "");
-                            if (b64) fs.writeFileSync(path.resolve(__dirname, "qr.png"), Buffer.from(b64, "base64"));
-                        } catch { /* ignore */ }
+                        ws.loginState.qrDataUrl = dataUrl;
+                        ws.loginState.status = "waiting_qr";
                         break;
                     }
                     case LoginQRCallbackEventType.QRCodeScanned:
-                        loginState.status = "scanned";
+                        ws.loginState.status = "scanned";
                         break;
                     case LoginQRCallbackEventType.QRCodeExpired:
-                        loginState.status = "error";
-                        loginState.error = "QR hết hạn, hãy bấm Đăng nhập QR lại.";
+                        ws.loginState.status = "error";
+                        ws.loginState.error = "QR hết hạn, hãy bấm Đăng nhập QR lại.";
                         break;
                     case LoginQRCallbackEventType.QRCodeDeclined:
-                        loginState.status = "error";
-                        loginState.error = "Đã từ chối trên điện thoại.";
+                        ws.loginState.status = "error";
+                        ws.loginState.error = "Đã từ chối trên điện thoại.";
                         break;
                     case LoginQRCallbackEventType.GotLoginInfo:
                         saved = ev.data;
@@ -537,11 +565,11 @@ async function startQrLogin() {
             };
             saveAccountSession(s);
             apiPool.set(String(ctx.uid), api);
-            loginState = { status: "ok", qrDataUrl: null, uid: String(ctx.uid), error: null };
+            ws.loginState = { status: "ok", qrDataUrl: null, uid: String(ctx.uid), error: null };
         } catch (e) {
-            loginState = { status: "error", qrDataUrl: null, uid: null, error: e.message || String(e) };
+            ws.loginState = { status: "error", qrDataUrl: null, uid: null, error: e.message || String(e) };
         }
-    })();
+    });
 }
 
 async function runInviteJob({ grid, link = "", idsRaw, batch = 3, delay = 5, dry = false, maxTargets = 0 }) {
@@ -566,9 +594,10 @@ async function runInviteJob({ grid, link = "", idsRaw, batch = 3, delay = 5, dry
         existing = new Set([...(g?.memberIds || []), ...(g?.currentMems || []).map((m) => m.id), ...memVerIds]);
     } catch { /* ignore */ }
 
+    const ws = getWs();
     let queue = uids.filter((u) => !existing.has(u) && u !== selfUid);
     if (Number(maxTargets) > 0) queue = queue.slice(0, Number(maxTargets));
-    currentJob = {
+    const job = {
         id: Date.now(),
         type: "invite",
         running: true,
@@ -579,45 +608,46 @@ async function runInviteJob({ grid, link = "", idsRaw, batch = 3, delay = 5, dry
         errors: 0,
         logs: [],
     };
+    ws.currentJob = job;
     pushJobLog(`Bắt đầu mời ${queue.length} UID vào nhóm ${grid} (bỏ qua ${uids.length - queue.length} trùng/bản thân). ${dry ? "[DRY RUN]" : ""}`);
 
-    (async () => {
+    wsStorage.run(ws, async () => {
         try {
             const bSize = Math.max(1, Number(batch) || 3);
             const dSec = Math.max(1, Number(delay) || 5);
             for (let i = 0; i < queue.length; i += bSize) {
-                if (currentJob.stopRequested) {
+                if (job.stopRequested) {
                     pushJobLog("Đã dừng theo yêu cầu.");
                     break;
                 }
                 const chunk = queue.slice(i, i + bSize);
                 if (dry) {
-                    currentJob.done += chunk.length;
+                    job.done += chunk.length;
                     pushJobLog(`[DRY] Mời: ${chunk.join(", ")}`);
                 } else {
                     try {
                         const r = await api.addUserToGroup(chunk.length === 1 ? chunk[0] : chunk, grid);
                         const errSet = new Set(r.errorMembers || []);
                         const okCount = chunk.filter((u) => !errSet.has(u)).length;
-                        currentJob.sent += okCount;
-                        currentJob.errors += chunk.length - okCount;
-                        currentJob.done += chunk.length;
+                        job.sent += okCount;
+                        job.errors += chunk.length - okCount;
+                        job.done += chunk.length;
                         pushJobLog(`Batch ${i + 1}-${i + chunk.length}: OK ${okCount}/${chunk.length}${errSet.size ? ` (lỗi: ${[...errSet].join(",")})` : ""}`);
                     } catch (e) {
-                        currentJob.errors += chunk.length;
-                        currentJob.done += chunk.length;
+                        job.errors += chunk.length;
+                        job.done += chunk.length;
                         pushJobLog(`Lỗi batch ${i + 1}: ${e.message || e}`);
                     }
                 }
-                if (i + bSize < queue.length && !currentJob.stopRequested) {
-                    await sleepJob(dSec * 1000 + rnd(-dSec * 400, dSec * 600), currentJob);
+                if (i + bSize < queue.length && !job.stopRequested) {
+                    await sleepJob(dSec * 1000 + rnd(-dSec * 400, dSec * 600), job);
                 }
             }
-            pushJobLog(`Hoàn tất! Đã gửi OK: ${currentJob.sent}/${currentJob.total}, Lỗi: ${currentJob.errors}`);
+            pushJobLog(`Hoàn tất! Đã gửi OK: ${job.sent}/${job.total}, Lỗi: ${job.errors}`);
         } finally {
-            currentJob.running = false;
+            job.running = false;
         }
-    })();
+    });
 }
 
 async function runJoinJob({ linksRaw, delay = 5, maxTargets = 0 }) {
@@ -631,9 +661,10 @@ async function runJoinJob({ linksRaw, delay = 5, maxTargets = 0 }) {
     ];
     if (Number(maxTargets) > 0) links = links.slice(0, Number(maxTargets));
     if (!links.length) throw new Error("Không tìm thấy link nhóm Zalo hợp lệ nào");
+    const ws = getWs();
     const api = await getApi();
 
-    currentJob = {
+    const job = {
         id: Date.now(),
         type: "join",
         running: true,
@@ -644,26 +675,27 @@ async function runJoinJob({ linksRaw, delay = 5, maxTargets = 0 }) {
         errors: 0,
         logs: [],
     };
+    ws.currentJob = job;
     pushJobLog(`Bắt đầu tham gia ${links.length} nhóm qua link...`);
 
-    (async () => {
+    wsStorage.run(ws, async () => {
         try {
             const dSec = Math.max(1, Number(delay) || 5);
             for (let i = 0; i < links.length; i++) {
-                if (currentJob.stopRequested) {
+                if (job.stopRequested) {
                     pushJobLog("Đã dừng theo yêu cầu.");
                     break;
                 }
                 const link = links[i];
                 try {
                     await api.joinGroupLink(link);
-                    currentJob.sent += 1;
-                    currentJob.done += 1;
+                    job.sent += 1;
+                    job.done += 1;
                     pushJobLog(`OK (${i + 1}/${links.length}) Đã tham gia: ${link}`);
                 } catch (e) {
                     const msg = e.message || String(e);
-                    currentJob.errors += 1;
-                    currentJob.done += 1;
+                    job.errors += 1;
+                    job.done += 1;
                     const hint = msg.includes("240")
                         ? " (chờ admin duyệt)"
                         : msg.includes("178")
@@ -671,26 +703,27 @@ async function runJoinJob({ linksRaw, delay = 5, maxTargets = 0 }) {
                             : "";
                     pushJobLog(`Lỗi (${i + 1}/${links.length}) ${link}: ${msg}${hint}`);
                 }
-                if (i + 1 < links.length && !currentJob.stopRequested) {
-                    await sleepJob(dSec * 1000 + rnd(-dSec * 300, dSec * 500), currentJob);
+                if (i + 1 < links.length && !job.stopRequested) {
+                    await sleepJob(dSec * 1000 + rnd(-dSec * 300, dSec * 500), job);
                 }
             }
-            pushJobLog(`Hoàn tất! Thành công: ${currentJob.sent}/${currentJob.total}, Lỗi/Chờ duyệt: ${currentJob.errors}`);
+            pushJobLog(`Hoàn tất! Thành công: ${job.sent}/${job.total}, Lỗi/Chờ duyệt: ${job.errors}`);
         } finally {
-            currentJob.running = false;
+            job.running = false;
         }
-    })();
+    });
 }
 
 async function runAddFriendJob({ idsRaw, msg = "Chào {name}, kết bạn với mình nhé!", delay = 8, dry = false, namesMap = {}, maxTargets = 0 }) {
     const ids = parseIds(idsRaw);
     if (!ids.length) throw new Error("Danh sách UID trống");
+    const ws = getWs();
     const api = await getApi();
     const selfUid = String(api.getContext().uid);
     let queue = ids.filter((id) => id !== selfUid);
     if (Number(maxTargets) > 0) queue = queue.slice(0, Number(maxTargets));
 
-    currentJob = {
+    const job = {
         id: Date.now(),
         type: "addfriend",
         running: true,
@@ -701,42 +734,43 @@ async function runAddFriendJob({ idsRaw, msg = "Chào {name}, kết bạn với 
         errors: 0,
         logs: [],
     };
+    ws.currentJob = job;
     pushJobLog(`Bắt đầu gửi lời mời kết bạn tới ${queue.length} UID. ${dry ? "[DRY RUN]" : ""}`);
 
-    (async () => {
+    wsStorage.run(ws, async () => {
         try {
             const dSec = Math.max(1, Number(delay) || 8);
             for (let i = 0; i < queue.length; i++) {
-                if (currentJob.stopRequested) {
+                if (job.stopRequested) {
                     pushJobLog("Đã dừng theo yêu cầu.");
                     break;
                 }
                 const id = queue[i];
                 const finalMsg = spinText(msg, namesMap[id] || "");
                 if (dry) {
-                    currentJob.done += 1;
+                    job.done += 1;
                     pushJobLog(`[DRY] Kết bạn (${i + 1}/${queue.length}) -> ${id}: "${finalMsg.slice(0, 60)}"`);
                 } else {
                     try {
                         await api.sendFriendRequest(finalMsg, id);
-                        currentJob.sent += 1;
-                        currentJob.done += 1;
+                        job.sent += 1;
+                        job.done += 1;
                         pushJobLog(`OK (${i + 1}/${queue.length}) đã gửi kết bạn -> ${id}`);
                     } catch (e) {
-                        currentJob.errors += 1;
-                        currentJob.done += 1;
+                        job.errors += 1;
+                        job.done += 1;
                         pushJobLog(`Lỗi (${i + 1}/${queue.length}) -> ${id}: ${e.message || e}`);
                     }
                 }
-                if (i + 1 < queue.length && !currentJob.stopRequested) {
-                    await sleepJob(dSec * 1000 + rnd(-dSec * 400, dSec * 600), currentJob);
+                if (i + 1 < queue.length && !job.stopRequested) {
+                    await sleepJob(dSec * 1000 + rnd(-dSec * 400, dSec * 600), job);
                 }
             }
-            pushJobLog(`Hoàn tất! Gửi kết bạn OK: ${currentJob.sent}/${currentJob.total}, Lỗi: ${currentJob.errors}`);
+            pushJobLog(`Hoàn tất! Gửi kết bạn OK: ${job.sent}/${job.total}, Lỗi: ${job.errors}`);
         } finally {
-            currentJob.running = false;
+            job.running = false;
         }
-    })();
+    });
 }
 
 async function runSendJob({ targetType, idsRaw, msg = "", delay = 8, dry = false, namesMap = {}, files = [], repeatCount = 1, maxTargets = 0 }) {
@@ -758,6 +792,7 @@ async function runSendJob({ targetType, idsRaw, msg = "", delay = 8, dry = false
         }
     }
 
+    const ws = getWs();
     const isGroup = targetType === "group";
     const type = isGroup ? ThreadType.Group : ThreadType.User;
     const api = await getApi();
@@ -767,7 +802,7 @@ async function runSendJob({ targetType, idsRaw, msg = "", delay = 8, dry = false
     const repeat = Math.max(1, Math.min(200, Number(repeatCount) || 1));
     const totalTasks = queue.length * repeat;
 
-    currentJob = {
+    const job = {
         id: Date.now(),
         type: "send",
         running: true,
@@ -778,16 +813,17 @@ async function runSendJob({ targetType, idsRaw, msg = "", delay = 8, dry = false
         errors: 0,
         logs: [],
     };
+    ws.currentJob = job;
     pushJobLog(`Bắt đầu gửi tới ${queue.length} ${isGroup ? "nhóm" : "cá nhân"} × ${repeat} lần = ${totalTasks} lượt${hasFiles ? ` (kèm ${files.length} tệp/ảnh)` : ""}. ${dry ? "[DRY RUN]" : ""}`);
 
-    (async () => {
+    wsStorage.run(ws, async () => {
         try {
             const dSec = Math.max(1, Number(delay) || 8);
             let step = 0;
             for (let rIdx = 0; rIdx < repeat; rIdx++) {
-                if (currentJob.stopRequested) break;
+                if (job.stopRequested) break;
                 for (let i = 0; i < queue.length; i++) {
-                    if (currentJob.stopRequested) {
+                    if (job.stopRequested) {
                         pushJobLog("Đã dừng theo yêu cầu.");
                         break;
                     }
@@ -795,37 +831,41 @@ async function runSendJob({ targetType, idsRaw, msg = "", delay = 8, dry = false
                     const id = queue[i];
                     const finalMsg = msg?.trim() ? spinText(msg, namesMap[id] || "") : "";
                     if (dry) {
-                        currentJob.done += 1;
+                        job.done += 1;
                         pushJobLog(`[DRY] (${step}/${totalTasks}) -> ${id}: "${finalMsg.slice(0, 50)}"${hasFiles ? ` + ${files.length} file` : ""}`);
                     } else {
                         try {
                             const content = tempFiles.length > 0 ? { msg: finalMsg, attachments: tempFiles } : finalMsg;
                             const r = await api.sendMessage(content, id, type);
-                            currentJob.sent += 1;
-                            currentJob.done += 1;
+                            job.sent += 1;
+                            job.done += 1;
                             pushJobLog(`OK (${step}/${totalTasks}) -> ${id} (msgId=${r?.message?.msgId ?? r?.attachment?.[0]?.msgId ?? ""})`);
                         } catch (e) {
-                            currentJob.errors += 1;
-                            currentJob.done += 1;
+                            job.errors += 1;
+                            job.done += 1;
                             pushJobLog(`Lỗi (${step}/${totalTasks}) -> ${id}: ${e.message || e}`);
                         }
                     }
-                    if (step < totalTasks && !currentJob.stopRequested) {
-                        await sleepJob(dSec * 1000 + rnd(-dSec * 400, dSec * 600), currentJob);
+                    if (step < totalTasks && !job.stopRequested) {
+                        await sleepJob(dSec * 1000 + rnd(-dSec * 400, dSec * 600), job);
                     }
                 }
             }
-            pushJobLog(`Hoàn tất! Gửi OK: ${currentJob.sent}/${currentJob.total}, Lỗi: ${currentJob.errors}`);
+            pushJobLog(`Hoàn tất! Gửi OK: ${job.sent}/${job.total}, Lỗi: ${job.errors}`);
         } finally {
             for (const fp of tempFiles) {
                 try { fs.unlinkSync(fp); } catch { /* ignore */ }
             }
-            currentJob.running = false;
+            job.running = false;
         }
-    })();
+    });
 }
 
-const server = http.createServer(async (req, res) => {
+const server = http.createServer((req, res) => {
+    const cookieMatch = String(req.headers.cookie || "").match(/(?:^|;\s*)zt_wid=([^;]+)/);
+    const rawWid = req.headers["x-workspace-id"] || (cookieMatch ? decodeURIComponent(cookieMatch[1]) : "");
+    const ws = getWorkspace(rawWid);
+    wsStorage.run(ws, async () => {
     const url = new URL(req.url, `http://localhost:${PORT}`);
     try {
         if (req.method === "GET" && url.pathname === "/") {
@@ -836,12 +876,12 @@ const server = http.createServer(async (req, res) => {
 
         if (req.method === "GET" && url.pathname === "/api/accounts") {
             const accounts = listAccounts();
-            return json(res, 200, { activeUid, accounts });
+            return json(res, 200, { activeUid: ws.activeUid, accounts });
         }
 
         if (req.method === "POST" && url.pathname === "/api/accounts/check") {
             const accounts = listAccounts();
-            const prevActive = activeUid;
+            const prevActive = ws.activeUid;
             const results = [];
             for (const acc of accounts) {
                 try {
@@ -855,7 +895,7 @@ const server = http.createServer(async (req, res) => {
                         phone: p.phoneNumber || acc.phone || "(ẩn)",
                         avatar: p.avatar || acc.avatar || "",
                     };
-                    fs.writeFileSync(path.join(SESSIONS_DIR, `${acc.uid}.json`), JSON.stringify(updated, null, 2));
+                    fs.writeFileSync(path.join(ws.sessionsDir, `${acc.uid}.json`), JSON.stringify(updated, null, 2));
                     results.push({
                         uid: acc.uid,
                         name: updated.name,
@@ -873,8 +913,8 @@ const server = http.createServer(async (req, res) => {
                     });
                 }
             }
-            activeUid = prevActive;
-            return json(res, 200, { activeUid, accounts: results });
+            ws.activeUid = prevActive;
+            return json(res, 200, { activeUid: ws.activeUid, accounts: results });
         }
 
         if (req.method === "POST" && url.pathname === "/api/accounts/switch") {
@@ -886,42 +926,33 @@ const server = http.createServer(async (req, res) => {
             realtimeMap.clear();
             groupsCache.clear();
             friendsCache.clear();
-            activeUid = String(uid);
-            fs.writeFileSync(ACTIVE_FILE, activeUid);
-            fs.writeFileSync(SESSION_FILE, JSON.stringify(s, null, 2));
-            return json(res, 200, { activeUid });
+            ws.activeUid = String(uid);
+            fs.writeFileSync(ws.activeFile, ws.activeUid);
+            return json(res, 200, { activeUid: ws.activeUid });
         }
 
         if (req.method === "POST" && url.pathname === "/api/logout") {
             const body = await readBody(req).catch(() => ({}));
-            const targetUid = String(body?.uid || activeUid || "");
+            const targetUid = String(body?.uid || ws.activeUid || "");
             if (targetUid) {
-                if (targetUid === activeUid) {
+                if (targetUid === ws.activeUid) {
                     stopActiveListener();
                     realtimeMap.clear();
                 }
                 apiPool.delete(targetUid);
                 groupsCache.clear();
                 friendsCache.clear();
-                const fp = path.join(SESSIONS_DIR, `${targetUid}.json`);
+                const fp = path.join(ws.sessionsDir, `${targetUid}.json`);
                 try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch { /* ignore */ }
-                try {
-                    if (fs.existsSync(SESSION_FILE)) {
-                        const cur = JSON.parse(fs.readFileSync(SESSION_FILE, "utf8"));
-                        if (String(cur?.uid) === targetUid) fs.unlinkSync(SESSION_FILE);
-                    }
-                } catch { /* ignore */ }
-                if (activeUid === targetUid) activeUid = null;
+                if (ws.activeUid === targetUid) ws.activeUid = null;
             }
             const remaining = listAccounts();
-            if (activeUid) {
-                const nextS = loadSession(activeUid);
-                if (nextS) fs.writeFileSync(SESSION_FILE, JSON.stringify(nextS, null, 2));
-                fs.writeFileSync(ACTIVE_FILE, activeUid);
+            if (ws.activeUid) {
+                fs.writeFileSync(ws.activeFile, ws.activeUid);
             } else {
-                try { if (fs.existsSync(ACTIVE_FILE)) fs.unlinkSync(ACTIVE_FILE); } catch { /* ignore */ }
+                try { if (fs.existsSync(ws.activeFile)) fs.unlinkSync(ws.activeFile); } catch { /* ignore */ }
             }
-            return json(res, 200, { activeUid, accounts: remaining });
+            return json(res, 200, { activeUid: ws.activeUid, accounts: remaining });
         }
 
         if (req.method === "GET" && url.pathname === "/api/me") {
@@ -956,17 +987,17 @@ const server = http.createServer(async (req, res) => {
 
         if (req.method === "POST" && url.pathname === "/api/login") {
             await startQrLogin();
-            return json(res, 200, loginState);
+            return json(res, 200, ws.loginState);
         }
 
         if (req.method === "GET" && url.pathname === "/api/login/status") {
-            return json(res, 200, loginState);
+            return json(res, 200, ws.loginState);
         }
 
         if (req.method === "GET" && url.pathname === "/api/groups") {
             const mergeAll = url.searchParams.get("all") === "1";
             const force = url.searchParams.get("force") === "1";
-            const cacheKey = `${activeUid || "default"}_${mergeAll ? "all" : "one"}`;
+            const cacheKey = `${ws.activeUid || "default"}_${mergeAll ? "all" : "one"}`;
             const cached = groupsCache.get(cacheKey);
             if (!force && cached && Date.now() - cached.ts < CACHE_TTL_MS) {
                 return json(res, 200, { groups: cached.data, cached: true });
@@ -1065,16 +1096,16 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (req.method === "POST" && url.pathname === "/api/add-friends") {
-            if (currentJob?.running) return json(res, 409, { error: "Đang có tác vụ khác đang chạy." });
+            if (ws.currentJob?.running) return json(res, 409, { error: "Đang có tác vụ khác đang chạy." });
             const body = await readBody(req);
             await runAddFriendJob(body);
-            return json(res, 200, { started: true, jobId: currentJob.id });
+            return json(res, 200, { started: true, jobId: ws.currentJob.id });
         }
 
         if (req.method === "GET" && url.pathname === "/api/friends") {
             const mergeAll = url.searchParams.get("all") === "1";
             const force = url.searchParams.get("force") === "1";
-            const cacheKey = `${activeUid || "default"}_${mergeAll ? "all" : "one"}`;
+            const cacheKey = `${ws.activeUid || "default"}_${mergeAll ? "all" : "one"}`;
             const cached = friendsCache.get(cacheKey);
             if (!force && cached && Date.now() - cached.ts < CACHE_TTL_MS) {
                 return json(res, 200, { friends: cached.data, cached: true });
@@ -1149,13 +1180,13 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (req.method === "POST" && url.pathname === "/api/scan-multi") {
-            if (multiScanJob?.running) return json(res, 409, { error: "Đang quét gộp nhóm rồi." });
+            if (ws.multiScanJob?.running) return json(res, 409, { error: "Đang quét gộp nhóm rồi." });
             const { grids = [], detail = true, chat = true, pages = 30 } = await readBody(req);
             if (!grids.length) return json(res, 400, { error: "Chưa chọn nhóm nào" });
 
             const api = await getApi();
             const merged = new Map();
-            multiScanJob = {
+            const scanJob = {
                 running: true,
                 stopRequested: false,
                 totalGroups: grids.length,
@@ -1165,49 +1196,50 @@ const server = http.createServer(async (req, res) => {
                 totalFromChat: 0,
                 members: [],
             };
+            ws.multiScanJob = scanJob;
 
-            (async () => {
+            wsStorage.run(ws, async () => {
                 try {
                     for (const grid of grids) {
-                        if (multiScanJob.stopRequested) break;
-                        multiScanJob.currentGroup = grid;
+                        if (scanJob.stopRequested) break;
+                        scanJob.currentGroup = grid;
                         try {
                             const resScan = await scanSingleGroupMembers(api, grid, {
                                 detail,
                                 scanChat: chat,
                                 maxPages: Number(pages),
                             });
-                            multiScanJob.currentGroup = resScan.groupName;
-                            multiScanJob.totalFromChat += resScan.scannedFromChat || 0;
+                            scanJob.currentGroup = resScan.groupName;
+                            scanJob.totalFromChat += resScan.scannedFromChat || 0;
                             for (const m of resScan.members) {
                                 if (!merged.has(m.uid)) merged.set(m.uid, m);
                             }
-                            multiScanJob.totalUnique = merged.size;
+                            scanJob.totalUnique = merged.size;
                         } catch { /* ignore group error */ }
-                        multiScanJob.doneGroups += 1;
+                        scanJob.doneGroups += 1;
                     }
-                    multiScanJob.members = [...merged.values()];
+                    scanJob.members = [...merged.values()];
                 } finally {
-                    multiScanJob.running = false;
+                    scanJob.running = false;
                 }
-            })();
+            });
 
             return json(res, 200, { started: true });
         }
 
         if (req.method === "GET" && url.pathname === "/api/scan-multi/status") {
-            return json(res, 200, multiScanJob || { running: false, members: [] });
+            return json(res, 200, ws.multiScanJob || { running: false, members: [] });
         }
 
         if (req.method === "POST" && url.pathname === "/api/scan-multi/stop") {
-            if (multiScanJob?.running) multiScanJob.stopRequested = true;
+            if (ws.multiScanJob?.running) ws.multiScanJob.stopRequested = true;
             return json(res, 200, { stopping: true });
         }
 
         if (req.method === "POST" && url.pathname === "/api/listen/start") {
             const api = await getApi();
-            if (!listenerActive) {
-                listenerError = null;
+            if (!ws.listenerActive) {
+                ws.listenerError = null;
                 api.listener.removeAllListeners("message");
                 api.listener.removeAllListeners("reaction");
                 api.listener.removeAllListeners("old_reactions");
@@ -1221,7 +1253,7 @@ const server = http.createServer(async (req, res) => {
                     if (msg.type === ThreadType.Group) {
                         const uid = String(msg.data?.uidFrom || "");
                         if (!uid || uid === "0") return;
-                        realtimeMap.set(uid, {
+                        ws.realtimeMap.set(uid, {
                             uid,
                             name: msg.data?.dName || "",
                             zaloName: msg.data?.dName || "",
@@ -1236,8 +1268,8 @@ const server = http.createServer(async (req, res) => {
                     if (rx.threadId) {
                         const uid = String(rx.data?.uidFrom || "");
                         if (!uid || uid === "0") return;
-                        if (!realtimeMap.has(uid)) {
-                            realtimeMap.set(uid, {
+                        if (!ws.realtimeMap.has(uid)) {
+                            ws.realtimeMap.set(uid, {
                                 uid,
                                 name: rx.data?.dName || "",
                                 zaloName: rx.data?.dName || "",
@@ -1253,8 +1285,8 @@ const server = http.createServer(async (req, res) => {
                     if (!isGroup) return;
                     for (const rx of reactions || []) {
                         const uid = String(rx.data?.uidFrom || "");
-                        if (!uid || uid === "0" || realtimeMap.has(uid)) continue;
-                        realtimeMap.set(uid, {
+                        if (!uid || uid === "0" || ws.realtimeMap.has(uid)) continue;
+                        ws.realtimeMap.set(uid, {
                             uid,
                             name: rx.data?.dName || "",
                             zaloName: rx.data?.dName || "",
@@ -1270,7 +1302,7 @@ const server = http.createServer(async (req, res) => {
                     for (const um of ums) {
                         const uid = String(um?.id || "");
                         if (!uid || uid === "0") continue;
-                        realtimeMap.set(uid, {
+                        ws.realtimeMap.set(uid, {
                             uid,
                             name: um?.dName || "",
                             zaloName: um?.dName || "",
@@ -1284,8 +1316,8 @@ const server = http.createServer(async (req, res) => {
                 api.listener.on("typing", (tp) => {
                     const gid = String(tp.data?.gid || "");
                     const uid = String(tp.data?.uid || "");
-                    if (!gid || !uid || uid === "0" || realtimeMap.has(uid)) return;
-                    realtimeMap.set(uid, {
+                    if (!gid || !uid || uid === "0" || ws.realtimeMap.has(uid)) return;
+                    ws.realtimeMap.set(uid, {
                         uid,
                         name: "",
                         zaloName: "",
@@ -1296,18 +1328,18 @@ const server = http.createServer(async (req, res) => {
                     });
                 });
                 api.listener.on("error", (err) => {
-                    listenerError = err?.message || "Lỗi kết nối WebSocket";
+                    ws.listenerError = err?.message || "Lỗi kết nối WebSocket";
                 });
                 api.listener.on("disconnected", (code, reason) => {
-                    listenerActive = false;
-                    listenerError = code === 3000
+                    ws.listenerActive = false;
+                    ws.listenerError = code === 3000
                         ? "Bị ngắt vì đăng nhập Zalo Web ở tab/nơi khác (3000)"
                         : `Ngắt kết nối (${code}${reason ? ": " + reason : ""})`;
                 });
                 api.listener.on("closed", (code, reason) => {
-                    listenerActive = false;
+                    ws.listenerActive = false;
                     if (code !== 1000) {
-                        listenerError = `Đã đóng kết nối (${code}${reason ? ": " + reason : ""})`;
+                        ws.listenerError = `Đã đóng kết nối (${code}${reason ? ": " + reason : ""})`;
                     }
                 });
 
@@ -1319,9 +1351,9 @@ const server = http.createServer(async (req, res) => {
                 } catch (e) {
                     if (!String(e.message || "").includes("Already started")) throw e;
                 }
-                listenerActive = true;
+                ws.listenerActive = true;
             }
-            return json(res, 200, { active: true, count: realtimeMap.size, error: listenerError });
+            return json(res, 200, { active: true, count: ws.realtimeMap.size, error: ws.listenerError });
         }
 
         if (req.method === "POST" && url.pathname === "/api/listen/stop") {
@@ -1329,51 +1361,51 @@ const server = http.createServer(async (req, res) => {
                 const api = await getApi();
                 api.listener.stop();
             } catch { /* ignore */ }
-            listenerActive = false;
-            listenerError = null;
-            return json(res, 200, { active: false, count: realtimeMap.size, error: null });
+            ws.listenerActive = false;
+            ws.listenerError = null;
+            return json(res, 200, { active: false, count: ws.realtimeMap.size, error: null });
         }
 
         if (req.method === "POST" && url.pathname === "/api/listen/pull-old") {
             const api = await getApi();
-            if (!listenerActive) return json(res, 400, { error: "Hãy bật Bắt Realtime trước." });
+            if (!ws.listenerActive) return json(res, 400, { error: "Hãy bật Bắt Realtime trước." });
             try {
                 api.listener.requestOldReactions(ThreadType.Group);
                 api.listener.requestOldMessages(ThreadType.Group);
             } catch { /* ignore */ }
-            return json(res, 200, { ok: true, count: realtimeMap.size });
+            return json(res, 200, { ok: true, count: ws.realtimeMap.size });
         }
 
         if (req.method === "GET" && url.pathname === "/api/listen/status") {
             return json(res, 200, {
-                active: listenerActive,
-                count: realtimeMap.size,
-                error: listenerError,
-                members: [...realtimeMap.values()],
+                active: ws.listenerActive,
+                count: ws.realtimeMap.size,
+                error: ws.listenerError,
+                members: [...ws.realtimeMap.values()],
             });
         }
 
         if (req.method === "POST" && url.pathname === "/api/invite") {
-            if (currentJob?.running) return json(res, 409, { error: "Đang có tác vụ khác đang chạy." });
+            if (ws.currentJob?.running) return json(res, 409, { error: "Đang có tác vụ khác đang chạy." });
             const body = await readBody(req);
             await runInviteJob(body);
-            return json(res, 200, { started: true, jobId: currentJob.id });
+            return json(res, 200, { started: true, jobId: ws.currentJob.id });
         }
 
         if (req.method === "POST" && url.pathname === "/api/send") {
-            if (currentJob?.running) return json(res, 409, { error: "Đang có tác vụ khác đang chạy." });
+            if (ws.currentJob?.running) return json(res, 409, { error: "Đang có tác vụ khác đang chạy." });
             const body = await readBody(req);
             await runSendJob(body);
-            return json(res, 200, { started: true, jobId: currentJob.id });
+            return json(res, 200, { started: true, jobId: ws.currentJob.id });
         }
 
         if (req.method === "GET" && url.pathname === "/api/job") {
-            return json(res, 200, currentJob || { running: false, logs: [] });
+            return json(res, 200, ws.currentJob || { running: false, logs: [] });
         }
 
         if (req.method === "POST" && url.pathname === "/api/job/stop") {
-            if (currentJob?.running && !currentJob.stopRequested) {
-                currentJob.stopRequested = true;
+            if (ws.currentJob?.running && !ws.currentJob.stopRequested) {
+                ws.currentJob.stopRequested = true;
                 pushJobLog("Đang dừng tác vụ ngay lập tức...");
             }
             return json(res, 200, { stopping: true });
@@ -1394,10 +1426,10 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (req.method === "POST" && url.pathname === "/api/join-groups") {
-            if (currentJob?.running) return json(res, 409, { error: "Đang có tác vụ khác đang chạy." });
+            if (ws.currentJob?.running) return json(res, 409, { error: "Đang có tác vụ khác đang chạy." });
             const body = await readBody(req);
             await runJoinJob(body);
-            return json(res, 200, { started: true, jobId: currentJob.id });
+            return json(res, 200, { started: true, jobId: ws.currentJob.id });
         }
 
         if (req.method === "POST" && url.pathname === "/api/join-group") {
@@ -1415,6 +1447,7 @@ const server = http.createServer(async (req, res) => {
         }
         json(res, 500, { error: e.message || String(e) });
     }
+    });
 });
 
 server.listen(PORT, "127.0.0.1", () => {
