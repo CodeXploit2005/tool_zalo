@@ -4,7 +4,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, Search, Lock, X } from "lucide-react";
 import { ZaloGroup } from "@/types/zalo";
 import { Avatar } from "./Avatar";
-import { cn } from "@/lib/utils";
+import { cn, filterByKeyword } from "@/lib/utils";
 
 export function SearchableGroupSelect({
   groups,
@@ -26,9 +26,7 @@ export function SearchableGroupSelect({
   const selected = useMemo(() => groups.find((g) => g.grid === value) || null, [groups, value]);
 
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return groups;
-    return groups.filter((g) => (g.name || "").toLowerCase().includes(q) || g.grid.includes(q));
+    return filterByKeyword(groups, query, (g) => g.name || "", (g) => g.grid);
   }, [groups, query]);
 
   useEffect(() => {

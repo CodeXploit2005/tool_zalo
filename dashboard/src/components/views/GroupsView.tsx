@@ -23,7 +23,7 @@ import { Avatar } from "@/components/ui/Avatar";
 import { Select } from "@/components/ui/Select";
 import { TableSkeleton } from "@/components/ui/Skeleton";
 import { EmptyState } from "@/components/ui/EmptyState";
-import { downloadCsv } from "@/lib/utils";
+import { downloadCsv, filterByKeyword } from "@/lib/utils";
 
 type FilterMode = "all" | "admin" | "hidden" | "public" | "big";
 type SortMode = "total_desc" | "total_asc" | "name_asc" | "name_desc";
@@ -60,13 +60,12 @@ export function GroupsView({
   const [pageSize, setPageSize] = useState(10);
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
     const list = groups.filter((g) => {
       if (filter === "admin" && !g.isAdmin) return false;
       if (filter === "hidden" && !g.isHidden) return false;
       if (filter === "public" && g.isHidden) return false;
       if (filter === "big" && (g.total || 0) < 100) return false;
-      return !q || (g.name || "").toLowerCase().includes(q) || g.grid.includes(q);
+      return true;
     });
     list.sort((a, b) => {
       if (sort === "total_asc") return a.total - b.total;
@@ -74,7 +73,7 @@ export function GroupsView({
       if (sort === "name_desc") return (b.name || "").localeCompare(a.name || "");
       return b.total - a.total;
     });
-    return list;
+    return filterByKeyword(list, search, (g) => g.name || "", (g) => g.grid);
   }, [groups, search, filter, sort]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));

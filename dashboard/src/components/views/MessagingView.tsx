@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Send, UserPlus, StopCircle, Search, Sparkles, ShieldAlert, Paperclip, FileText, Video, X } from "lucide-react";
+import { Send, UserPlus, StopCircle, Search, Sparkles, Paperclip, FileText, Video, X } from "lucide-react";
 import { JobStatus, SystemSettings, ZaloFriend, ZaloGroup, ZaloMember } from "@/types/zalo";
 import { Card } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
@@ -10,12 +10,15 @@ import { SearchableGroupSelect } from "@/components/ui/SearchableGroupSelect";
 import { NumberInput } from "@/components/ui/NumberInput";
 import { Select } from "@/components/ui/Select";
 import { Modal } from "@/components/ui/Modal";
+import { filterByKeyword } from "@/lib/utils";
+import { uploadRawFile } from "@/lib/api";
 
 export interface AttachedFileItem {
   name: string;
   size: number;
   type: string;
-  base64: string;
+  file: File;
+  previewUrl?: string;
 }
 
 export function MessagingView({
@@ -64,7 +67,8 @@ export function MessagingView({
     dry: boolean;
     repeatCount: number;
     maxTargets: number;
-    files: { name: string; base64: string }[];
+    files?: { name: string; base64: string }[];
+    fileIds?: string[];
   }) => void;
   onStartInvite: (payload: { grid: string; link?: string; idsRaw: string; batch: number; delay: number; dry: boolean; maxTargets: number }) => void;
   onStartAddFriend: (payload: { idsRaw: string; msg: string; delay: number; dry: boolean; maxTargets: number }) => void;
@@ -74,6 +78,7 @@ export function MessagingView({
   const [attachedFiles, setAttachedFiles] = useState<AttachedFileItem[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [fileError, setFileError] = useState("");
+  const [uploadingFiles, setUploadingFiles] = useState(false);
   const [sendDelay, setSendDelay] = useState(settings.defaultSendDelay);
   const [repeatCount, setRepeatCount] = useState(settings.defaultRepeatCount);
   const [maxTargets, setMaxTargets] = useState(settings.defaultMaxTargets);
@@ -96,28 +101,38 @@ export function MessagingView({
   const [confirmOpen, setConfirmOpen] = useState(false);
 
   const targetList = useMemo(() => {
-    const q = targetSearch.trim().toLowerCase();
     if (sendType === "group") {
-      return groups
-        .filter((g) => !q || g.name.toLowerCase().includes(q) || g.grid.includes(q))
+      return filterByKeyword(groups, targetSearch, (g) => g.name, (g) => g.grid)
         .map((g) => ({ id: g.grid, name: g.name, sub: `${g.total} thành viên`, avatar: g.avatar }));
     }
     if (sendType === "friend") {
-      return friends
-        .filter((f) => !q || (f.name || "").toLowerCase().includes(q) || f.uid.includes(q))
+      return filterByKeyword(friends, targetSearch, (f) => f.name || f.zaloName, (f) => f.uid)
         .map((f) => ({ id: f.uid, name: f.name || f.zaloName, sub: f.uid, avatar: f.avatar }));
     }
-    return members
-      .filter((m) => !q || (m.name || "").toLowerCase().includes(q) || m.uid.includes(q))
+    return filterByKeyword(members, targetSearch, (m) => m.name || m.zaloName || m.uid, (m) => m.uid)
       .map((m) => ({ id: m.uid, name: m.name || m.zaloName || m.uid, sub: m.uid, avatar: m.avatar }));
   }, [sendType, groups, friends, members, targetSearch]);
 
   const pct = job.total ? Math.round(((job.done || 0) / job.total) * 100) : 0;
 
-  const handleConfirmExecute = () => {
+  const handleConfirmExecute = async () => {
     setConfirmOpen(false);
     if (mode === "send") {
       const idsRaw = manualIds.trim() || [...selectedSendTargets].join("\n");
+      let fileIds: string[] = [];
+      if (attachedFiles.length > 0) {
+        setUploadingFiles(true);
+        setFileError("");
+        try {
+          const uploaded = await Promise.all(attachedFiles.map((f) => uploadRawFile(f.file)));
+          fileIds = uploaded.map((u) => u.fileId);
+        } catch (e) {
+          setFileError((e as Error).message || "Lỗi tải tệp lên máy chủ");
+          setUploadingFiles(false);
+          return;
+        }
+        setUploadingFiles(false);
+      }
       onStartSend({
         targetType: sendType === "group" ? "group" : "user",
         idsRaw,
@@ -126,7 +141,7 @@ export function MessagingView({
         dry: false,
         repeatCount,
         maxTargets,
-        files: attachedFiles.map((f) => ({ name: f.name, base64: f.base64 })),
+        fileIds,
       });
     } else if (mode === "invite") {
       onStartInvite({
@@ -185,11 +200,6 @@ export function MessagingView({
           >
             Kết bạn
           </button>
-        </div>
-
-        <div className="flex items-center gap-2 text-xs text-amber-500 bg-amber-500/10 border border-amber-500/20 px-3 py-1.5 rounded-xl">
-          <ShieldAlert className="w-4 h-4 shrink-0" />
-          <span>Tuân thủ giới hạn nền tảng và chỉ gửi tới người nhận hợp lệ</span>
         </div>
       </div>
 
@@ -313,19 +323,17 @@ export function MessagingView({
                         setFileError(`Tệp "${file.name}" (${Math.round(file.size / 1024 / 1024)}MB) vượt quá giới hạn 50MB.`);
                         return;
                       }
-                      const reader = new FileReader();
-                      reader.onload = () => {
-                        setAttachedFiles((prev) => [
-                          ...prev.slice(0, 9),
-                          {
-                            name: file.name,
-                            size: file.size,
-                            type: file.type,
-                            base64: String(reader.result || ""),
-                          },
-                        ]);
-                      };
-                      reader.readAsDataURL(file);
+                      const previewUrl = file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined;
+                      setAttachedFiles((prev) => [
+                        ...prev.slice(0, 9),
+                        {
+                          name: file.name,
+                          size: file.size,
+                          type: file.type,
+                          file,
+                          previewUrl,
+                        },
+                      ]);
                     });
                     e.target.value = "";
                   }}
@@ -353,8 +361,8 @@ export function MessagingView({
                       key={`${f.name}-${idx}`}
                       className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-[var(--card-elevated)] border border-[var(--border)] text-xs"
                     >
-                      {f.type.startsWith("image/") ? (
-                        <img src={f.base64} alt={f.name} className="w-7 h-7 rounded-md object-cover shrink-0" />
+                      {f.type.startsWith("image/") && f.previewUrl ? (
+                        <img src={f.previewUrl} alt={f.name} className="w-7 h-7 rounded-md object-cover shrink-0" />
                       ) : isVideo ? (
                         <Video className="w-4 h-4 text-purple-500 shrink-0" />
                       ) : (
@@ -406,8 +414,8 @@ export function MessagingView({
             </div>
 
             <div className="flex items-center gap-2 pt-1">
-              <Button variant="success" onClick={triggerAction} disabled={job.running} icon={<Send className="w-4 h-4" />}>
-                {selectedSendTargets.size > 0 ? `Chạy (${selectedSendTargets.size} đối tượng)` : "Chạy"}
+              <Button variant="success" onClick={triggerAction} loading={uploadingFiles} disabled={job.running || uploadingFiles} icon={<Send className="w-4 h-4" />}>
+                {uploadingFiles ? "Đang tải tệp lên..." : selectedSendTargets.size > 0 ? `Chạy (${selectedSendTargets.size} đối tượng)` : "Chạy"}
               </Button>
               <Button variant="danger" onClick={onStopJob} disabled={!job.running} icon={<StopCircle className="w-4 h-4" />}>
                 Dừng
@@ -524,7 +532,7 @@ export function MessagingView({
         }
       >
         <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-          Vui lòng đảm bảo nội dung phù hợp, tuân thủ giới hạn tần suất của nền tảng và chỉ gửi tới những người dùng/nhóm hợp lệ.
+          Xác nhận bắt đầu thực thi tác vụ gửi tin/yêu cầu qua tài khoản Zalo đang kết nối?
         </p>
       </Modal>
     </div>

@@ -25,7 +25,7 @@ import { SearchableGroupSelect } from "@/components/ui/SearchableGroupSelect";
 import { Select } from "@/components/ui/Select";
 import { TableSkeleton } from "@/components/ui/Skeleton";
 import { EmptyState } from "@/components/ui/EmptyState";
-import { downloadCsv, maskString } from "@/lib/utils";
+import { downloadCsv, filterByKeyword, maskString } from "@/lib/utils";
 
 export function MembersView({
   groups,
@@ -79,20 +79,19 @@ export function MembersView({
   const [pageSize, setPageSize] = useState(15);
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return members.filter((m) => {
+    const byRole = members.filter((m) => {
       if (roleFilter === "no_admin" && m.isAdmin) return false;
       if (roleFilter === "chat_only" && !m.fromChat) return false;
       if (roleFilter === "board_only" && !m.fromBoard) return false;
       if (roleFilter === "link_only" && !m.fromLink) return false;
-      return (
-        !q ||
-        (m.name || "").toLowerCase().includes(q) ||
-        (m.zaloName || "").toLowerCase().includes(q) ||
-        (m.groupName || "").toLowerCase().includes(q) ||
-        m.uid.includes(q)
-      );
+      return true;
     });
+    return filterByKeyword(
+      byRole,
+      search,
+      (m) => `${m.name || ""} ${m.zaloName || ""} ${m.groupName || ""}`,
+      (m) => m.uid
+    );
   }, [members, search, roleFilter]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));

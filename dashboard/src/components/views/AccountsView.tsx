@@ -20,6 +20,7 @@ import { Badge } from "@/components/ui/Badge";
 import { Avatar } from "@/components/ui/Avatar";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { Modal } from "@/components/ui/Modal";
+import { filterByKeyword } from "@/lib/utils";
 
 export function AccountsView({
   accounts,
@@ -42,13 +43,11 @@ export function AccountsView({
   const [confirmLogoutUid, setConfirmLogoutUid] = useState<string | null>(null);
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return accounts.filter(
-      (a) =>
-        !q ||
-        (a.name || "").toLowerCase().includes(q) ||
-        a.uid.includes(q) ||
-        (a.phone || "").toLowerCase().includes(q)
+    return filterByKeyword(
+      accounts,
+      search,
+      (a) => a.name || "",
+      (a) => `${a.uid} ${a.phone || ""}`
     );
   }, [accounts, search]);
 

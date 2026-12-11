@@ -493,7 +493,8 @@ function DashboardShell() {
     dry: boolean;
     repeatCount: number;
     maxTargets: number;
-    files: { name: string; base64: string }[];
+    files?: { name: string; base64: string }[];
+    fileIds?: string[];
   }) => {
     try {
       await apiFetch("/api/send", {

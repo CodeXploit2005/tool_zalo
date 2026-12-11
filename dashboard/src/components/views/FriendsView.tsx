@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/Button";
 import { Avatar } from "@/components/ui/Avatar";
 import { TableSkeleton } from "@/components/ui/Skeleton";
 import { EmptyState } from "@/components/ui/EmptyState";
-import { downloadCsv, maskString } from "@/lib/utils";
+import { downloadCsv, filterByKeyword, maskString } from "@/lib/utils";
 
 export function FriendsView({
   friends,
@@ -36,14 +36,11 @@ export function FriendsView({
   const [pageSize, setPageSize] = useState(15);
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return friends.filter(
-      (f) =>
-        !q ||
-        (f.name || "").toLowerCase().includes(q) ||
-        (f.zaloName || "").toLowerCase().includes(q) ||
-        f.uid.includes(q) ||
-        (f.phone || "").includes(q)
+    return filterByKeyword(
+      friends,
+      search,
+      (f) => `${f.name || ""} ${f.zaloName || ""}`,
+      (f) => `${f.uid} ${f.phone || ""}`
     );
   }, [friends, search]);
 
