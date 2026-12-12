@@ -14,10 +14,15 @@ export function identifyAccount(storage) {
     return { accountUid: uid, prefix: String(prefix) };
 }
 
-function normalizeRow(raw) {
+// Zalo's IDB snowflake adapter (CGkH) stores message IDs padded with '#'
+// to 24 characters. Only decode that exact storage representation; actor
+// UIDs must still come from the keys of the native reactions map.
+export function normalizeRow(raw, { stored = false } = {}) {
     if (!raw || raw.msgType !== "chat.reaction" || !/^g[1-9]\d*$/.test(String(raw.idTo || ""))) return null;
     if (typeof raw.rMsgId === "number" && !Number.isSafeInteger(raw.rMsgId)) return null;
-    if (!uidPattern.test(String(raw.rMsgId || ""))) return null;
+    let messageId = String(raw.rMsgId || "");
+    if (stored && messageId.length === 24 && /^#+[1-9]\d*$/.test(messageId)) messageId = messageId.replace(/^#+/, "");
+    if (!uidPattern.test(messageId)) return null;
     let reactions = raw.reactions;
     if (typeof reactions === "string") { try { reactions = JSON.parse(reactions); } catch { return null; } }
     if (!reactions || typeof reactions !== "object" || Array.isArray(reactions)) return null;
@@ -25,15 +30,17 @@ function normalizeRow(raw) {
     for (const [uid, counts] of Object.entries(reactions)) {
         if (uid !== "0" && !uidPattern.test(uid)) continue;
         if (!counts || typeof counts !== "object" || Array.isArray(counts)) continue;
-        actors[uid] = Object.fromEntries(Object.entries(counts).filter(([type, count]) => /^\d+$/.test(type) && typeof count === "number" && Number.isFinite(count) && count >= 0));
+        // The official cache uses '9k+' when a reaction counter saturates.
+        // Preserve this explicit positive marker; never infer actors from totals.
+        actors[uid] = Object.fromEntries(Object.entries(counts).filter(([type, count]) => /^\d+$/.test(type) && ((typeof count === "number" && Number.isFinite(count) && count >= 0) || count === "9k+")));
     }
-    return { idTo: String(raw.idTo), msgType: "chat.reaction", rMsgId: String(raw.rMsgId), lastUpdate: Number(raw.lastUpdate) || 0, reactions: actors };
+    return { idTo: String(raw.idTo), msgType: "chat.reaction", rMsgId: messageId, lastUpdate: Number(raw.lastUpdate) || 0, reactions: actors };
 }
 
 export function readRecentReactions(storage, account = identifyAccount(storage)) {
     const rows = JSON.parse(storage.getItem(`${account.prefix}_react`) || "[]");
     if (!Array.isArray(rows)) throw new Error("Kho cảm xúc hiện tại có định dạng không hỗ trợ.");
-    return rows.map(normalizeRow).filter(Boolean);
+    return rows.map(row => normalizeRow(row)).filter(Boolean);
 }
 
 export function matchesReactionDatabase(name, account) {
@@ -66,7 +73,7 @@ async function readDatabase(indexedDB, name, rowLimit) {
                 const entry = cursor.result;
                 if (!entry) return;
                 if (visited++ >= rowLimit) { truncated = true; return; }
-                const row = normalizeRow(entry.value);
+                const row = normalizeRow(entry.value, { stored: true });
                 if (row) rows.push(row);
                 entry.continue();
             };
@@ -96,4 +103,23 @@ export async function collectSnapshot({ storage, indexedDB, groups = [] }) {
     const after = identifyAccount(storage);
     if (after.accountUid !== account.accountUid || after.prefix !== account.prefix) throw new Error("Tài khoản Zalo Web vừa thay đổi; chưa gửi dữ liệu. Hãy lấy lại.");
     return { format: "zalo-web-activity/v1", accountUid: account.accountUid, exportedAt: new Date().toISOString(), groups, reactions, coverage };
+}
+
+// localStorage can stay unchanged while the phone sync updates IndexedDB. Use
+// the collected snapshot as the cache key so automatic capture notices either.
+export function snapshotSignature(snapshot) {
+    const sortKeys = (value) => {
+        if (Array.isArray(value)) return value.map(sortKeys);
+        if (!value || typeof value !== "object") return value;
+        return Object.fromEntries(Object.keys(value).sort().map((key) => [key, sortKeys(value[key])]));
+    };
+    const reactions = [...(snapshot.reactions || [])].map(sortKeys).sort((a, b) =>
+        `${a.idTo}:${a.rMsgId}:${a.lastUpdate}:${JSON.stringify(a)}`.localeCompare(`${b.idTo}:${b.rMsgId}:${b.lastUpdate}:${JSON.stringify(b)}`));
+    return JSON.stringify(sortKeys({
+        format: snapshot.format,
+        accountUid: snapshot.accountUid,
+        groups: snapshot.groups || [],
+        reactions,
+        coverage: snapshot.coverage || {},
+    }));
 }

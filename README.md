@@ -12,6 +12,22 @@ node zalo-tool.mjs
 
 Yêu cầu: Node 18+ (đã test trên Node 22).
 
+### Giao diện local và cảm xúc từ Zalo Web
+
+```bash
+npm --prefix dashboard install
+npm run build:ui
+npm run ui
+# Chạy trong terminal khác:
+npm --prefix dashboard start
+```
+
+Mở http://localhost:3000, thêm tài khoản bằng QR rồi vào màn hình thành viên và chọn **Cảm xúc từ Zalo Web → Kết nối Zalo Web**. Chrome hoặc Edge được mở với hồ sơ riêng, giữ phiên cho lần sau. Có thể cấu hình đường dẫn trình duyệt bằng `ZALO_CHROME_PATH`.
+
+Quét QR bằng đúng tài khoản đã chọn, mở nhóm và danh sách cảm xúc trong cửa sổ riêng. Tool đọc kho Web mỗi 10 giây, lưu theo tài khoản và từ chối nhập khi tài khoản không khớp. Realtime API được tạm dừng trong lúc phiên Web riêng hoạt động. Chỉ những UID thực sự có trong kho Web được nhập; tính năng không bảo đảm khôi phục đủ lịch sử cảm xúc của nhóm.
+
+Kiểm tra tự động: `node --test *.test.mjs browser-extension/exporter.test.mjs` và `npm run build:ui`. Việc lấy đủ 5 UID QT8 từ tài khoản thật vẫn cần kiểm chứng sau khi đăng nhập.
+
 ## 2. Đăng nhập (1 lần)
 
 ```bash

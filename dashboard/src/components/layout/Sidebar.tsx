@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useEffect, useState } from "react";
 import {
   LayoutDashboard,
   UserCog,
@@ -11,7 +11,6 @@ import {
   History,
   Settings,
   PanelLeftClose,
-  PanelLeftOpen,
   X,
   Sun,
   Moon,
@@ -19,7 +18,6 @@ import {
 import { NavSection } from "@/types/zalo";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/Badge";
-import { Tooltip } from "@/components/ui/Tooltip";
 
 export const NAV_ITEMS: { id: NavSection; label: string; icon: React.ReactNode }[] = [
   { id: "overview", label: "Tổng quan", icon: <LayoutDashboard className="w-4 h-4 shrink-0" /> },
@@ -52,45 +50,42 @@ function SidebarContent({
   counts: { accounts: number; groups: number; friends: number; members: number };
 }) {
   return (
-    <div className="flex flex-col h-full">
+    <div className="sidebar-content flex flex-col h-full min-w-0" data-collapsed={collapsed}>
       {/* Brand */}
-      <div
-        className={cn(
-          "h-16 flex items-center border-b border-[var(--border)] shrink-0",
-          collapsed ? "justify-center px-2" : "justify-between px-3.5"
-        )}
-      >
-        {!collapsed ? (
-          <div className="flex items-center gap-2.5 overflow-hidden">
-            <img
-              src="/logo.jpg"
-              alt="Zalo Tool"
-              className="w-9 h-9 rounded-xl object-cover shrink-0 shadow-sm border border-[var(--border-strong)]"
-            />
-            <div className="flex items-center gap-2 overflow-hidden">
-              <span className="font-bold text-sm tracking-tight text-[var(--text-primary)] whitespace-nowrap">
-                Zalo Tool
-              </span>
-              <Badge variant="vip">VIP PRO</Badge>
-            </div>
+      <div className="relative h-16 border-b border-[var(--border)] shrink-0 overflow-hidden">
+        <div className="sidebar-brand absolute left-3 right-[50px] top-0 h-full flex items-center gap-2 overflow-hidden" aria-hidden={collapsed}>
+          <img
+            src="/logo.jpg"
+            alt=""
+            className="w-8 h-8 rounded-xl object-cover shrink-0 shadow-sm border border-[var(--border-strong)]"
+          />
+          <div className="flex items-center gap-1.5 whitespace-nowrap">
+            <span className="font-bold text-sm tracking-tight text-[var(--text-primary)]">
+              Zalo Tool
+            </span>
+            <Badge variant="vip">VIP PRO</Badge>
           </div>
-        ) : null}
+        </div>
 
         {onCloseMobile ? (
           <button
+            type="button"
             onClick={onCloseMobile}
-            className="p-2 rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--card-elevated)] transition-colors"
+            className="absolute right-[18px] top-4 w-8 h-8 flex items-center justify-center rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--card-elevated)] transition-colors"
             aria-label="Đóng menu"
           >
             <X className="w-4 h-4" />
           </button>
         ) : (
           <button
+            type="button"
             onClick={onToggleCollapse}
-            className="p-2 rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--card-elevated)] transition-colors"
+            className="absolute right-[18px] top-4 w-8 h-8 flex items-center justify-center rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--card-elevated)] transition-colors"
             title={collapsed ? "Mở rộng thanh bên" : "Thu gọn thanh bên"}
+            aria-label={collapsed ? "Mở rộng thanh bên" : "Thu gọn thanh bên"}
+            aria-expanded={!collapsed}
           >
-            {collapsed ? <PanelLeftOpen className="w-4 h-4" /> : <PanelLeftClose className="w-4 h-4" />}
+            <PanelLeftClose className={cn("sidebar-toggle-icon w-4 h-4", collapsed && "rotate-180")} />
           </button>
         )}
       </div>
@@ -110,42 +105,39 @@ function SidebarContent({
               ? counts.members
               : null;
 
-          const btn = (
+          return (
             <button
               key={item.id}
+              type="button"
               onClick={() => {
                 onSelect(item.id);
                 if (onCloseMobile) onCloseMobile();
               }}
               className={cn(
-                "w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13px] font-medium transition-all duration-150",
+                "w-full h-10 flex items-center overflow-hidden rounded-xl text-[13px] font-medium transition-colors duration-150",
                 isActive
                   ? "bg-blue-600 text-white shadow-sm shadow-blue-600/25"
-                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--card-elevated)]",
-                collapsed && "justify-center px-0"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--card-elevated)]"
               )}
+              title={collapsed ? item.label : undefined}
+              aria-label={item.label}
+              aria-current={isActive ? "page" : undefined}
             >
-              {item.icon}
-              {!collapsed ? <span className="truncate flex-1 text-left">{item.label}</span> : null}
-              {!collapsed && badgeCount !== null ? (
-                <span
-                  className={cn(
-                    "text-[11px] px-1.5 py-0.5 rounded-md font-semibold",
-                    isActive ? "bg-white/20 text-white" : "bg-[var(--card-elevated)] text-[var(--text-secondary)]"
-                  )}
-                >
-                  {badgeCount}
-                </span>
-              ) : null}
+              <span className="w-12 h-full shrink-0 flex items-center justify-center" aria-hidden="true">{item.icon}</span>
+              <span className="sidebar-label flex items-center gap-2 min-w-0 flex-1 pr-3" aria-hidden={collapsed}>
+                <span className="truncate flex-1 text-left">{item.label}</span>
+                {badgeCount !== null ? (
+                  <span
+                    className={cn(
+                      "text-[11px] px-1.5 py-0.5 rounded-md font-semibold shrink-0",
+                      isActive ? "bg-white/20 text-white" : "bg-[var(--card-elevated)] text-[var(--text-secondary)]"
+                    )}
+                  >
+                    {badgeCount}
+                  </span>
+                ) : null}
+              </span>
             </button>
-          );
-
-          return collapsed ? (
-            <Tooltip key={item.id} label={item.label}>
-              {btn}
-            </Tooltip>
-          ) : (
-            btn
           );
         })}
       </nav>
@@ -156,17 +148,15 @@ function SidebarContent({
           type="button"
           onClick={onToggleTheme}
           title={theme === "dark" ? "Chuyển sang Chế độ Sáng" : "Chuyển sang Chế độ Tối"}
-          className={cn(
-            "w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13px] font-medium bg-[var(--card-elevated)] hover:bg-[var(--border-strong)] text-[var(--text-primary)] border border-[var(--border)] transition-colors",
-            collapsed && "justify-center px-0"
-          )}
+          aria-label={theme === "dark" ? "Chuyển sang Chế độ Sáng" : "Chuyển sang Chế độ Tối"}
+          className="w-full h-10 flex items-center overflow-hidden rounded-xl text-[13px] font-medium bg-[var(--card-elevated)] hover:bg-[var(--border-strong)] text-[var(--text-primary)] border border-[var(--border)] transition-colors"
         >
-          {theme === "dark" ? <Sun className="w-4 h-4 text-amber-400 shrink-0" /> : <Moon className="w-4 h-4 text-blue-600 shrink-0" />}
-          {!collapsed ? (
-            <span className="flex-1 text-left truncate">
-              {theme === "dark" ? "Chế độ Sáng" : "Chế độ Tối"}
-            </span>
-          ) : null}
+          <span className="w-12 h-full shrink-0 flex items-center justify-center" aria-hidden="true">
+            {theme === "dark" ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-blue-600" />}
+          </span>
+          <span className="sidebar-label min-w-0 flex-1 pr-3 text-left truncate" aria-hidden={collapsed}>
+            {theme === "dark" ? "Chế độ Sáng" : "Chế độ Tối"}
+          </span>
         </button>
       </div>
     </div>
@@ -176,8 +166,6 @@ function SidebarContent({
 export function Sidebar({
   active,
   onSelect,
-  collapsed,
-  onToggleCollapse,
   mobileOpen,
   onCloseMobile,
   theme,
@@ -186,28 +174,36 @@ export function Sidebar({
 }: {
   active: NavSection;
   onSelect: (id: NavSection) => void;
-  collapsed: boolean;
-  onToggleCollapse: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
   theme: "dark" | "light";
   onToggleTheme: () => void;
   counts: { accounts: number; groups: number; friends: number; members: number };
 }) {
+  const [collapsed, setCollapsed] = useState(false);
+
+  useEffect(() => {
+    const compactViewport = window.matchMedia("(max-width: 1023px)");
+    const updateCompactViewport = () => setCollapsed(compactViewport.matches);
+    updateCompactViewport();
+    compactViewport.addEventListener("change", updateCompactViewport);
+    return () => compactViewport.removeEventListener("change", updateCompactViewport);
+  }, []);
+
+  const toggleCollapsed = () => setCollapsed(previous => !previous);
+
   return (
     <>
       {/* Desktop / Tablet Sidebar */}
       <aside
-        className={cn(
-          "hidden md:flex sticky top-0 h-screen shrink-0 border-r border-[var(--border)] bg-[var(--card)]/95 backdrop-blur-md flex-col transition-all duration-200 select-none z-30",
-          collapsed ? "w-[68px]" : "w-[252px]"
-        )}
+        className="sidebar-desktop hidden md:flex sticky top-0 h-screen shrink-0 border-r border-[var(--border)] bg-[var(--card)] flex-col select-none z-30"
+        data-collapsed={collapsed}
       >
         <SidebarContent
           active={active}
           onSelect={onSelect}
           collapsed={collapsed}
-          onToggleCollapse={onToggleCollapse}
+          onToggleCollapse={toggleCollapsed}
           theme={theme}
           onToggleTheme={onToggleTheme}
           counts={counts}
@@ -217,7 +213,7 @@ export function Sidebar({
       {/* Mobile Drawer (Always mounted for smooth open & close slide transitions) */}
       <div
         className={cn(
-          "fixed inset-0 z-50 md:hidden flex transition-visibility duration-300",
+          "fixed inset-0 z-50 md:hidden flex transition-[visibility] duration-300 motion-reduce:transition-none",
           mobileOpen ? "pointer-events-auto visible" : "pointer-events-none invisible"
         )}
         aria-hidden={!mobileOpen}
@@ -225,13 +221,13 @@ export function Sidebar({
         <div
           onClick={onCloseMobile}
           className={cn(
-            "fixed inset-0 bg-black/60 backdrop-blur-sm transition-opacity duration-300 ease-out",
+            "fixed inset-0 bg-black/60 backdrop-blur-sm transition-opacity duration-300 ease-out motion-reduce:transition-none",
             mobileOpen ? "opacity-100" : "opacity-0"
           )}
         />
         <aside
           className={cn(
-            "relative w-[272px] max-w-[82vw] h-full bg-[var(--card)] border-r border-[var(--border-strong)] z-10 shadow-2xl transition-transform duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] will-change-transform",
+            "relative w-[272px] max-w-[82vw] h-full bg-[var(--card)] border-r border-[var(--border-strong)] z-10 shadow-2xl transition-transform duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] will-change-transform motion-reduce:transition-none",
             mobileOpen ? "translate-x-0" : "-translate-x-full"
           )}
         >
@@ -239,7 +235,7 @@ export function Sidebar({
             active={active}
             onSelect={onSelect}
             collapsed={false}
-            onToggleCollapse={onToggleCollapse}
+            onToggleCollapse={toggleCollapsed}
             onCloseMobile={onCloseMobile}
             theme={theme}
             onToggleTheme={onToggleTheme}

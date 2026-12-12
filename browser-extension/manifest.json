@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Zalo Web → Zalo Tool",
-  "version": "1.0.0",
-  "description": "Đọc UID cảm xúc đang lưu trong tài khoản Zalo Web và chuyển về Zalo Tool trên máy này.",
+  "version": "1.1.1",
+  "description": "Đọc UID cảm xúc trong Zalo Web sau đồng bộ PC và chuyển về Zalo Tool trên máy này.",
   "permissions": ["storage", "activeTab"],
   "host_permissions": ["http://127.0.0.1:3456/*"],
   "background": { "service_worker": "background.js", "type": "module" },

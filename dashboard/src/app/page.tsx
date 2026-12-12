@@ -8,14 +8,17 @@ import {
   MeResponse,
   MultiScanStatus,
   NavSection,
+  PhoneSyncStatus,
   RealtimeStatus,
   SystemSettings,
   ZaloAccount,
   ZaloFriend,
   ZaloGroup,
   ZaloMember,
+  ZdbSyncStatus,
 } from "@/types/zalo";
 import { apiFetch } from "@/lib/api";
+import { mergeGroupActivity } from "@/lib/group-sync.mjs";
 import { ToastProvider, useToast } from "@/components/ui/Toast";
 import { Modal } from "@/components/ui/Modal";
 import { Button } from "@/components/ui/Button";
@@ -46,7 +49,6 @@ function DashboardShell() {
   const { toast } = useToast();
 
   const [section, setSection] = useState<NavSection>("overview");
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [settings, setSettings] = useState<SystemSettings>(DEFAULT_SETTINGS);
@@ -56,6 +58,7 @@ function DashboardShell() {
   const [checkingAccounts, setCheckingAccounts] = useState(false);
   const [loadingMe, setLoadingMe] = useState(false);
 
+  const [groupCatalogReady, setGroupCatalogReady] = useState(false);
   const [groups, setGroups] = useState<ZaloGroup[]>([]);
   const [loadingGroups, setLoadingGroups] = useState(false);
   const [selectedGroups, setSelectedGroups] = useState<Set<string>>(new Set());
@@ -93,7 +96,6 @@ function DashboardShell() {
   const [createIdsText, setCreateIdsText] = useState("");
 
   const [activities, setActivities] = useState<ActivityEntry[]>([]);
-  const [webBridge, setWebBridge] = useState<{ pairingCode: string; expiresAt: string } | null>(null);
   const [qrModalOpen, setQrModalOpen] = useState(false);
   const [loginStatus, setLoginStatus] = useState<LoginStatus>({
     status: "idle",
@@ -106,21 +108,20 @@ function DashboardShell() {
   const jobTimer = useRef<NodeJS.Timeout | null>(null);
   const multiTimer = useRef<NodeJS.Timeout | null>(null);
   const loggedSyncResults = useRef(new Set<string>());
-  const [syncPhoneState, setSyncPhoneState] = useState<{ running: boolean; message: string; completedAt?: string; status?: string }>({ running: false, message: "" });
+  const [syncPhoneState, setSyncPhoneState] = useState<PhoneSyncStatus>({ running: false, status: "idle", message: "" });
+  const [zdbState, setZdbState] = useState<ZdbSyncStatus>({ running: false, status: "idle", message: "" });
+  const [syncSubmitting, setSyncSubmitting] = useState<"phone" | "zdb" | null>(null);
+  const syncSubmission = useRef<"phone" | "zdb" | null>(null);
+  const syncStatusRevision = useRef(0);
+  const syncOwner = groups.find(group => group.grid === scanGrid)?.ownerUid || me?.uid;
+  const syncContext = useRef({ owner: syncOwner, grid: scanGrid });
+  const syncResultFloor = useRef({ owner: syncOwner, phone: 0, zdb: 0 });
+  if (syncResultFloor.current.owner !== syncOwner) syncResultFloor.current = { owner: syncOwner, phone: 0, zdb: 0 };
+  syncContext.current = { owner: syncOwner, grid: scanGrid };
 
   const addActivity = useCallback((title: string, detail: string, status: ActivityEntry["status"] = "info") => {
     const time = new Date().toLocaleTimeString("vi-VN", { hour12: false });
     setActivities((prev) => [{ id: `${Date.now()}-${Math.random()}`, time, title, detail, status }, ...prev.slice(0, 49)]);
-  }, []);
-
-  // Responsive auto-collapse on smaller viewports
-  useEffect(() => {
-    const onResize = () => {
-      if (window.innerWidth < 1024) setSidebarCollapsed(true);
-    };
-    onResize();
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
   }, []);
 
   // Theme & Settings init
@@ -173,11 +174,15 @@ function DashboardShell() {
     const mergeAll = mergeOverride ?? settings.mergeAllAccounts;
     setLoadingGroups(true);
     try {
-      const d = await apiFetch<{ groups: ZaloGroup[] }>(mergeAll ? "/api/groups?all=1" : "/api/groups");
+      const d = await apiFetch<{ groups: ZaloGroup[] }>(mergeAll ? "/api/groups?all=1&force=1" : "/api/groups?force=1");
       const local = await apiFetch<{ groups: ZaloGroup[] }>("/api/activity/groups");
-      const merged = new Map((local.groups || []).map((g) => [g.grid, g]));
-      for (const group of d.groups || []) merged.set(group.grid, { ...merged.get(group.grid), ...group });
-      setGroups([...merged.values()]);
+      const current = mergeGroupActivity(d.groups || [], local.groups || []);
+      setGroups(current);
+      setGroupCatalogReady(true);
+      const joined = new Set(current.map(group => group.grid));
+      setSelectedGroups(previous => new Set([...previous].filter(grid => joined.has(grid))));
+      setScanGrid(previous => joined.has(previous) ? previous : current[0]?.grid || "");
+      setMembers(previous => previous.filter(member => !member.groupId || joined.has(member.groupId)));
       addActivity("Đồng bộ nhóm", `Đã tải ${d.groups?.length || 0} nhóm từ Zalo${mergeAll ? " (gộp tất cả TK)" : ""}`, "success");
     } catch (e) {
       toast((e as Error).message, "error");
@@ -215,8 +220,8 @@ function DashboardShell() {
       const d = await apiFetch<MeResponse>("/api/me");
       setMe(d);
       if (d.accounts) setAccounts(d.accounts);
-      const local = await apiFetch<{ groups: ZaloGroup[] }>("/api/activity/groups");
-      if (local.groups?.length) {
+      const local = await apiFetch<{ groups: ZaloGroup[] }>("/api/activity/groups").catch(() => null);
+      if (!d.loggedIn && local?.groups?.length) {
         setGroups(local.groups);
         setScanGrid((previous) => previous || local.groups[0].grid);
       }
@@ -226,18 +231,36 @@ function DashboardShell() {
         await loadFriends();
       }
     } catch (e) {
+      setMe(previous => ({
+        ...previous,
+        loggedIn: false,
+        reason: "upstream_unavailable",
+        error: (e as Error).message,
+      }));
       toast((e as Error).message, "error");
     } finally {
       setLoadingMe(false);
     }
   }, [loadGroups, loadFriends, syncRealtime, toast]);
 
+  useEffect(() => {
+    const unavailable = (event: Event) => {
+      const detail = (event as CustomEvent<{ message?: string; reason?: string; accountUid?: string }>).detail;
+      if (detail?.accountUid && detail.accountUid !== me?.uid) return;
+      setMe(previous => previous ? { ...previous, loggedIn: false, error: detail?.message || "Cần đăng nhập lại Zalo.", reason: detail?.reason } : previous);
+      setRealtime(previous => ({ ...previous, active: false }));
+      setGroups(previous => previous.filter(group => group.hasSavedActivity || group.hasImportedReactions));
+    };
+    window.addEventListener("zalo-session-unavailable", unavailable);
+    return () => window.removeEventListener("zalo-session-unavailable", unavailable);
+  }, [me?.uid]);
+
   const clearAccountData = () => {
     memberRequest.current++;
     setMe(null);
     setRealtime({ active: false, count: 0, error: null, members: [] });
-    setWebBridge(null);
     setGroups([]);
+    setGroupCatalogReady(false);
     setFriends([]);
     setMembers([]);
     setSelectedGroups(new Set());
@@ -246,10 +269,16 @@ function DashboardShell() {
     setSelectedSendTargets(new Set());
     setScanMeta(null);
     setScanGrid("");
-    setSyncPhoneState({ running: false, message: "" });
+    syncStatusRevision.current++;
+    setSyncPhoneState({ running: false, status: "idle", message: "" });
+    setZdbState({ running: false, status: "idle", message: "" });
   };
 
   const handleSwitchAccount = async (uid: string) => {
+    if (uid === me?.uid) {
+      await loadMe();
+      return;
+    }
     try {
       await apiFetch("/api/accounts/switch", { method: "POST", body: JSON.stringify({ uid }) });
       clearAccountData();
@@ -268,9 +297,28 @@ function DashboardShell() {
         method: "POST",
       });
       setAccounts(res.accounts || []);
+      const selected = res.accounts.find(account => account.uid === res.activeUid);
+      if (selected) {
+        setMe(previous => ({
+          ...previous,
+          uid: selected.uid,
+          name: selected.name,
+          avatar: selected.avatar,
+          phone: selected.phone,
+          savedAt: selected.savedAt,
+          loggedIn: selected.live === true,
+          reason: selected.checkReason,
+          error: selected.checkError,
+        }));
+        if (!selected.live) setRealtime(previous => ({ ...previous, active: false }));
+      }
       const live = (res.accounts || []).filter((a) => a.live).length;
       toast(`Đã kiểm tra ${res.accounts?.length || 0} tài khoản (${live} Live)`, "success");
       addActivity("Kiểm tra tài khoản", `${live}/${res.accounts?.length || 0} tài khoản hoạt động`, "info");
+      if (selected?.live && !me?.loggedIn) {
+        await loadMe();
+        setAccounts(res.accounts);
+      }
     } catch (e) {
       toast((e as Error).message, "error");
     } finally {
@@ -353,7 +401,7 @@ function DashboardShell() {
     setLoadingMembers(true);
     try {
       const selectedGroup = groups.find((g) => g.grid === grid);
-      const useSaved = opts.cached || (selectedGroup?.hasImportedReactions && !me?.loggedIn);
+      const useSaved = opts.cached || ((selectedGroup?.hasImportedReactions || selectedGroup?.hasSavedActivity) && !me?.loggedIn);
       const ownerUid = selectedGroup?.ownerUid;
       const accParam = ownerUid ? `&accountUid=${encodeURIComponent(ownerUid)}` : "";
       const d = await apiFetch<{
@@ -383,8 +431,8 @@ function DashboardShell() {
         scannedFromReactions: d.scannedFromReactions,
       });
       if (!opts.cached) {
-        toast(`Đã ${useSaved ? "nạp" : "quét"} ${d.members?.length || 0} thành viên từ ${d.groupName}`, "success");
-        addActivity("Quét thành viên", `${d.groupName}: ${d.members?.length || 0}/${d.totalMember} thành viên`, "success");
+        toast(`Đã ${useSaved ? "nạp dữ liệu đã lưu" : "quét"}: ${d.members?.length || 0} UID từ ${d.groupName}`, d.members?.length ? "success" : "warning");
+        addActivity("Quét thành viên", `${d.groupName}: ${d.members?.length || 0}/${d.totalMember} UID`, d.members?.length ? "success" : "warning");
       }
     } catch (e) {
       toast((e as Error).message, "error");
@@ -401,25 +449,6 @@ function DashboardShell() {
       toast(`Đã nhận tên/ảnh cho ${result.resolved}/${result.attempted} UID.${result.resolved < result.attempted ? " Các UID còn lại chưa được Zalo trả hồ sơ." : ""}`, result.resolved ? "success" : "warning");
     } catch (error) { toast((error as Error).message, "error"); }
     finally { setLoadingMembers(false); }
-  };
-
-  const handleConnectWeb = async () => {
-    try { setWebBridge(await apiFetch<{ pairingCode: string; expiresAt: string }>("/api/web-activity/pair", { method: "POST", body: "{}" })); }
-    catch (error) { toast((error as Error).message, "error"); }
-  };
-
-  const handleImportWebReactions = async (records: string) => {
-    try {
-      const group = groups.find((g) => g.grid === scanGrid);
-      const result = await apiFetch<{ members: ZaloMember[]; importedReactorUids: number; groupName: string; totalMember: number; scannedFromChat: number; scannedFromReactions: number; notices?: string[] }>("/api/members/import-web-reactions", {
-        method: "POST", body: JSON.stringify({ records, accountUid: me?.uid, grid: scanGrid, groupName: group?.name, totalMember: group?.total }),
-      });
-      setMembers(result.members);
-      setScanMeta({ ...result, isHidden: group?.isHidden || false });
-      setGroups((previous) => previous.map((g) => g.grid === scanGrid ? { ...g, hasImportedReactions: true } : g));
-      toast(`Đã nạp ${result.importedReactorUids} người thả cảm xúc từ Zalo Web`, "success");
-      addActivity("Nhập cảm xúc Zalo Web", `${result.groupName}: ${result.importedReactorUids} UID cảm xúc`, "success");
-    } catch (error) { toast((error as Error).message, "error"); }
   };
 
   const handleScanMulti = async (grids: string[]) => {
@@ -476,8 +505,8 @@ function DashboardShell() {
     try {
       if (!realtime.active) {
         const s = await apiFetch<RealtimeStatus>("/api/listen/start", { method: "POST" });
-        setRealtime(s);
-        toast("Đã bật lắng nghe Realtime", "success");
+        setRealtime(previous => ({ ...previous, ...s }));
+        toast(s.active ? "Đã kết nối Realtime" : "Đang thiết lập kết nối Realtime…", s.active ? "success" : "info");
         addActivity("Bắt mem Realtime", "Đã bật lắng nghe tin nhắn nhóm", "info");
       } else {
         const s = await apiFetch<RealtimeStatus>("/api/listen/stop", { method: "POST" });
@@ -489,81 +518,128 @@ function DashboardShell() {
     }
   };
 
-  const handleImportRealtime = async () => {
-    const s = await apiFetch<RealtimeStatus>("/api/listen/status");
-    if (!s.members?.length) return;
-    setMembers((prev) => {
-      const map = new Map(prev.map((m) => [m.uid, m]));
-      for (const m of s.members) if (!map.has(m.uid)) map.set(m.uid, m);
-      return [...map.values()];
-    });
-    setSelectedMembers((prev) => {
-      const next = new Set(prev);
-      s.members.forEach((m) => next.add(m.uid));
-      return next;
-    });
-    toast(`Đã nạp ${s.members.length} UID từ Realtime`, "success");
+  const handleSyncPhone = async (days = 30) => {
+    if (syncSubmission.current || syncPhoneState.running || zdbState.running || !syncOwner) return;
+    const owner = syncOwner;
+    syncSubmission.current = "phone";
+    syncResultFloor.current.phone = Date.now();
+    syncStatusRevision.current++;
+    setSyncSubmitting("phone");
+    setSyncPhoneState({ running: true, status: "connecting", accountUid: owner, days, message: "Đang mở kết nối Zalo để gửi yêu cầu tới điện thoại…" });
+    try {
+      const job = await apiFetch<Partial<PhoneSyncStatus>>("/api/sync-phone", { method: "POST", body: JSON.stringify({ days, accountUid: owner }) });
+      if (syncContext.current.owner === owner) {
+        if (job.startedAt) syncResultFloor.current.phone = Date.parse(job.startedAt);
+        setSyncPhoneState({ running: true, status: "connecting", message: "Đang gửi yêu cầu đồng bộ tới điện thoại…", ...job, accountUid: owner, days });
+      }
+    } catch (e) {
+      if (syncContext.current.owner === owner) setSyncPhoneState({ running: false, status: "error", accountUid: owner, days, message: (e as Error).message });
+      toast((e as Error).message, "error");
+    } finally {
+      syncStatusRevision.current++;
+      syncSubmission.current = null;
+      setSyncSubmitting(null);
+    }
   };
 
-  const handleSyncPhone = async () => {
+  const handleSyncZdb = async () => {
+    if (!scanGrid || !syncOwner || syncSubmission.current || syncPhoneState.running || zdbState.running) return;
+    const owner = syncOwner;
+    const grid = scanGrid;
+    syncSubmission.current = "zdb";
+    syncResultFloor.current.zdb = Date.now();
+    syncStatusRevision.current++;
+    setSyncSubmitting("zdb");
+    setZdbState({ running: true, status: "connecting", accountUid: owner, grid, message: "Đang mở kết nối Zalo để yêu cầu gói dữ liệu điện thoại…" });
     try {
-      const ownerUid = groups.find((g) => g.grid === scanGrid)?.ownerUid;
-      await apiFetch("/api/sync-phone", { method: "POST", body: JSON.stringify({ days: 30, accountUid: ownerUid }) });
-      setSyncPhoneState({
-        running: true,
-        message: "Đang gửi yêu cầu đồng bộ 30 ngày từ điện thoại... Nếu Zalo trên điện thoại hỏi xác nhận, hãy bấm Đồng ý.",
-      });
-
-    } catch (e) {
-      toast((e as Error).message, "error");
+      const job = await apiFetch<ZdbSyncStatus>("/api/sync-zdb", { method: "POST", body: JSON.stringify({ grid, accountUid: owner }) });
+      if (syncContext.current.owner === owner) {
+        if (job.startedAt) syncResultFloor.current.zdb = Date.parse(job.startedAt);
+        setZdbState(job);
+      }
+    } catch (error) {
+      if (syncContext.current.owner === owner) setZdbState({ running: false, status: "error", accountUid: owner, grid, message: (error as Error).message });
+      toast((error as Error).message, "error");
+    } finally {
+      syncStatusRevision.current++;
+      syncSubmission.current = null;
+      setSyncSubmitting(null);
     }
   };
 
   useEffect(() => {
-    if (!me?.uid) return;
+    setSyncPhoneState(previous => previous.accountUid === syncOwner ? previous : { running: false, status: "idle", message: "", accountUid: syncOwner });
+    setZdbState(previous => previous.accountUid === syncOwner ? previous : { running: false, status: "idle", message: "", accountUid: syncOwner });
+    if (!syncOwner) return;
     let stopped = false;
-    let busy = false;
+    let timer: ReturnType<typeof setTimeout>;
+    let lastActivityPoll = 0;
+    let lastCompleted = "";
+    const accountParam = `accountUid=${encodeURIComponent(syncOwner)}`;
     const poll = async () => {
-      if (busy) return;
-      busy = true;
+      let delay = 2000;
+      const revision = syncStatusRevision.current;
       try {
-        const st = await apiFetch<{ running: boolean; status: string; message?: string; error?: string; completedAt?: string }>("/api/sync-phone/status");
-        if (!stopped) {
-          setSyncPhoneState({ running: st.running, status: st.status, message: st.message || st.error || "", completedAt: st.completedAt });
-          await syncRealtime();
-          const local = await apiFetch<{ groups: ZaloGroup[] }>("/api/activity/groups");
-          if (!stopped) setGroups((previous) => {
-            const merged = new Map(previous.map((g) => [g.grid, g]));
-            for (const g of local.groups) merged.set(g.grid, { ...g, ...merged.get(g.grid), hasImportedReactions: true });
-            return [...merged.values()];
+        if (syncSubmission.current) { delay = 750; return; }
+        const [phone, zdb] = await Promise.all([
+          apiFetch<PhoneSyncStatus>(`/api/sync-phone/status?${accountParam}`),
+          apiFetch<ZdbSyncStatus>(`/api/sync-zdb/status?${accountParam}`),
+        ]);
+        if (stopped || revision !== syncStatusRevision.current || syncContext.current.owner !== syncOwner) { delay = 750; return; }
+        const latestPhone = Math.max(Date.parse(phone.startedAt || "") || 0, Date.parse(phone.completedAt || "") || 0) >= syncResultFloor.current.phone;
+        const latestZdb = Math.max(Date.parse(zdb.startedAt || "") || 0, Date.parse(zdb.completedAt || "") || 0) >= syncResultFloor.current.zdb;
+        if (latestPhone) setSyncPhoneState({ ...phone, accountUid: syncOwner, message: phone.message || phone.error || "" });
+        if (latestZdb) setZdbState({ ...zdb, accountUid: syncOwner, message: zdb.message || zdb.error || "" });
+        delay = phone.running || zdb.running ? 750 : 2000;
+        const completed = `${phone.completedAt || ""}:${zdb.completedAt || ""}`;
+        if (Date.now() - lastActivityPoll >= 2000 || completed !== lastCompleted) {
+          lastActivityPoll = Date.now();
+          lastCompleted = completed;
+          void syncRealtime();
+          const local = await apiFetch<{ groups: ZaloGroup[]; membership?: { accountUid: string; grids: string[] } }>(`/api/activity/groups?${accountParam}`);
+          if (!stopped && revision === syncStatusRevision.current) setGroups((previous) => {
+            const joined = local.membership ? new Set(local.membership.grids) : null;
+            const current = joined ? previous.filter(group => (group.ownerUid && group.ownerUid !== local.membership?.accountUid) || joined.has(group.grid)) : previous;
+            return mergeGroupActivity(current, local.groups || [], { allowSavedOnly: !me?.loggedIn });
           });
         }
       } catch { /* keep the last known sync state during a brief connection failure */ }
-      finally { busy = false; }
+      finally { if (!stopped) timer = setTimeout(poll, delay); }
     };
     void poll();
-    const timer = setInterval(poll, 2000);
-    return () => { stopped = true; clearInterval(timer); };
-  }, [me?.loggedIn, me?.uid]);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [me?.loggedIn, syncOwner, syncRealtime]);
 
   useEffect(() => {
-    if (!syncPhoneState.completedAt || syncPhoneState.status !== "done" || !me?.uid) return;
-    const key = `${me.uid}:${syncPhoneState.completedAt}`;
-    if (loggedSyncResults.current.has(key)) return;
-    loggedSyncResults.current.add(key);
-    addActivity("Đồng bộ điện thoại", syncPhoneState.message || "Đã đồng bộ dữ liệu điện thoại", "success");
-  }, [syncPhoneState.completedAt, syncPhoneState.status, syncPhoneState.message, me?.uid, addActivity]);
+    for (const [kind, result] of [["Tin nhắn điện thoại", syncPhoneState], ["ZDB điện thoại", zdbState]] as const) {
+      if (result.running || !result.completedAt || !(result.syncCompleted || result.status === "done")) continue;
+      const key = `${kind}:${result.accountUid}:${result.completedAt}`;
+      if (loggedSyncResults.current.has(key)) continue;
+      loggedSyncResults.current.add(key);
+      toast(result.message || "Đã đồng bộ dữ liệu điện thoại", "success");
+      addActivity(kind, result.message || "Đã đồng bộ dữ liệu điện thoại", "success");
+    }
+  }, [syncPhoneState, zdbState, addActivity, toast]);
 
+  useEffect(() => {
+    if (!groupCatalogReady || !scanGrid || groups.some(group => group.grid === scanGrid)) return;
+    memberRequest.current++;
+    setScanGrid(""); setMembers([]); setScanMeta(null); setSelectedMembers(new Set());
+  }, [groups, groupCatalogReady, scanGrid]);
+
+  const groupActivityRevision = groups.find(g => g.grid === scanGrid)?.activityUpdatedAt || "";
   const selectedActivityKey = (realtime.members || [])
     .filter((m) => (m.groupId || m.groupName) === scanGrid)
-    .map((m) => `${m.uid}:${Boolean(m.fromReaction)}`).sort().join(",");
+    .map((m) => `${m.uid}:${Boolean(m.fromReaction)}`).sort().join(",") + (groupActivityRevision ? `:${groupActivityRevision}` : "");
 
   useEffect(() => {
-    const hasImport = groups.some((g) => g.grid === scanGrid && g.hasImportedReactions);
-    if ((!syncPhoneState.completedAt && !selectedActivityKey && !hasImport) || !scanGrid || syncPhoneState.running) return;
+    const hasImport = groups.some((g) => g.grid === scanGrid && (g.hasImportedReactions || g.hasSavedActivity));
+    const phoneCompleted = syncPhoneState.syncCompleted || syncPhoneState.status === "done";
+    const zdbCompleted = zdbState.syncCompleted || zdbState.status === "done";
+    if ((!phoneCompleted && !zdbCompleted && !selectedActivityKey && !hasImport) || !scanGrid || syncPhoneState.running || zdbState.running) return;
     // Use saved group activity immediately; do not re-download Cloud history.
     void handleScanGroup(scanGrid, { detail: true, chat: false, pages: 0, cached: true });
-  }, [syncPhoneState.completedAt, syncPhoneState.running, scanGrid, selectedActivityKey]);
+  }, [syncPhoneState.completedAt, syncPhoneState.running, zdbState.completedAt, zdbState.running, scanGrid, selectedActivityKey]);
 
   const startJobPolling = () => {
     setJob((prev) => ({ ...prev, running: true }));
@@ -682,8 +758,6 @@ function DashboardShell() {
       <Sidebar
         active={section}
         onSelect={setSection}
-        collapsed={sidebarCollapsed}
-        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
         theme={theme}
@@ -725,6 +799,9 @@ function DashboardShell() {
             <AccountsView
               accounts={accounts}
               activeUid={me?.uid}
+              connected={Boolean(me?.loggedIn)}
+              sessionReason={me?.reason}
+              sessionError={me?.error}
               checking={checkingAccounts}
               onCheckAll={handleCheckAllAccounts}
               onAddQr={handleOpenQr}
@@ -844,14 +921,15 @@ function DashboardShell() {
               onStopMultiScan={() => apiFetch("/api/scan-multi/stop", { method: "POST" })}
               onLookupPhone={handleLookupPhone}
               onToggleRealtime={handleToggleRealtime}
-              onImportRealtime={handleImportRealtime}
-              onImportWebReactions={handleImportWebReactions}
-              onConnectWeb={handleConnectWeb}
               onLoadProfiles={handleLoadProfiles}
+              sessionConnected={Boolean(me?.loggedIn)}
+              sessionMessage={me?.error || ""}
               onSyncPhone={handleSyncPhone}
-              syncPhoneRunning={syncPhoneState.running}
-              syncPhoneMessage={syncPhoneState.message}
-              syncPhoneCompleted={syncPhoneState.status === "done" && Boolean(syncPhoneState.completedAt)}
+              syncPhoneState={syncPhoneState}
+              syncSubmitting={syncSubmitting}
+              accountUid={syncOwner}
+              onSyncZdb={handleSyncZdb}
+              zdbState={zdbState}
               onAction={(action, uids) => {
                 if (action === "invite" || action === "addfriend") {
                   setInviteIdsText(uids.join("\n"));
@@ -933,17 +1011,6 @@ function DashboardShell() {
           ) : null}
         </main>
       </div>
-
-      <Modal open={Boolean(webBridge)} onClose={() => setWebBridge(null)} title="Kết nối dữ liệu thật từ Zalo Web" description="Mỗi tài khoản được lưu riêng theo UID nguồn.">
-        <div className="space-y-4 text-sm">
-          <p>1. <a className="text-blue-400 underline" href="/api/web-activity/extension.zip" download>Tải tiện ích</a>, giải nén. Mở chrome://extensions, bật Chế độ nhà phát triển, chọn Tải tiện ích đã giải nén và chọn thư mục vừa giải nén.</p>
-          <p>2. Mở chat.zalo.me bằng tài khoản đã thêm vào tool. Mở tiện ích, dán mã kết nối bên dưới rồi bấm Lưu kết nối và Lấy dữ liệu tài khoản này.</p>
-          <textarea readOnly className="w-full rounded border bg-transparent p-2" value={webBridge?.pairingCode || ""} aria-label="Mã kết nối Zalo Web" />
-          <Button onClick={() => navigator.clipboard.writeText(webBridge?.pairingCode || "")}>Sao chép mã</Button>
-          <p>Tiện ích tự nạp khi đổi tài khoản hoặc kho cảm xúc thay đổi. Tool tự cập nhật bảng. Mỗi người chỉ tính một lần trong mỗi nhóm.</p>
-          <p>Chỉ thu người có bằng chứng trong dữ liệu Web đã lưu. Mở tin nhắn cũ và danh sách cảm xúc để Web tải thêm dữ liệu, sau đó bấm Lấy dữ liệu tài khoản này. Chưa bảo đảm đủ toàn bộ thành viên nhóm.</p>
-        </div>
-      </Modal>
 
       {/* QR Login Modal */}
       <Modal

@@ -1,0 +1,2 @@
+export function isUpstreamRateLimit(error){return Number(error?.code)===221||error?.status===429||error?.response?.status===429||/(?:status code|HTTP) 429|too many requests|vượt quá số (?:request|lần)/i.test(String(error?.message||''));}
+export function profileRateLimitMessage(error){return Number(error?.code)===221?'Zalo giới hạn tra cứu hồ sơ (221). Đã tạm dừng để tránh gọi lặp.':'Zalo giới hạn tốc độ (429). Đã tạm dừng tra cứu hồ sơ.';}

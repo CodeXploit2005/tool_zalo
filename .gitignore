@@ -13,7 +13,9 @@ dashboard/tsconfig.tsbuildinfo
 
 *-runtime.log
 *-runtime-error.log
+*-runtime.err.log
 
 /research/zalo-web/
+/research/public-source/
 
 /outputs/managed-web-login.png

@@ -10,10 +10,11 @@ async function capture(force = false) {
     collecting = true;
     try {
         exporter ||= await import(chrome.runtime.getURL("exporter.mjs"));
-        const account = exporter.identifyAccount(localStorage);
-        const signature = `${account.accountUid}:${localStorage.getItem(`${account.prefix}_react`) || ""}`;
-        if (!force && signature === previousSignature) return { ok: true, unchanged: true };
+        // Phone-to-PC sync can update the Reaction IndexedDB without touching
+        // the localStorage cache. Collect first so both stores are fingerprinted.
         const snapshot = await exporter.collectSnapshot({ storage: localStorage, indexedDB });
+        const signature = exporter.snapshotSignature(snapshot);
+        if (!force && signature === previousSignature) return { ok: true, unchanged: true };
         const result = await chrome.runtime.sendMessage({ action: "import-snapshot", snapshot });
         if (result.ok) previousSignature = signature;
         return result;

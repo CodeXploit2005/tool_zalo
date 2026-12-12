@@ -29,7 +29,17 @@ export async function apiFetch<T>(url: string, opts: RequestInit = {}): Promise<
   });
   const data = await res.json();
   if (!res.ok) {
-    throw new Error(data?.error || `Lỗi máy chủ (${res.status})`);
+    if (res.status === 401 && typeof window !== "undefined") {
+      const queryAccount = new URL(url, window.location.origin).searchParams.get("accountUid");
+      let bodyAccount: string | undefined;
+      if (typeof opts.body === "string") {
+        try { bodyAccount = JSON.parse(opts.body)?.accountUid; } catch { /* The API will report invalid request bodies. */ }
+      }
+      window.dispatchEvent(new CustomEvent("zalo-session-unavailable", {
+        detail: { message: data?.error || data?.message, reason: data?.reason, accountUid: data?.accountUid || queryAccount || bodyAccount },
+      }));
+    }
+    throw new Error(data?.error || data?.message || `Lỗi máy chủ (${res.status})`);
   }
   return data as T;
 }

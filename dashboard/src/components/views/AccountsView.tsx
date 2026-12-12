@@ -26,6 +26,9 @@ import { filterByKeyword } from "@/lib/utils";
 export function AccountsView({
   accounts,
   activeUid,
+  connected,
+  sessionReason,
+  sessionError,
   checking,
   onCheckAll,
   onAddQr,
@@ -34,6 +37,9 @@ export function AccountsView({
 }: {
   accounts: ZaloAccount[];
   activeUid?: string;
+  connected: boolean;
+  sessionReason?: string;
+  sessionError?: string;
   checking: boolean;
   onCheckAll: () => void;
   onAddQr: () => void;
@@ -52,8 +58,11 @@ export function AccountsView({
     );
   }, [accounts, search]);
 
-  const liveCount = accounts.filter((a) => a.live === true).length;
-  const expiredCount = accounts.filter((a) => a.live === false).length;
+  const liveCount = accounts.filter((account) => account.uid === activeUid ? connected : account.live === true).length;
+  const needsLogin = (reason?: string) => ["session_restore_failed", "not_logged_in", "wrong_account"].includes(reason || "");
+  const expiredCount = accounts.filter((account) => account.uid === activeUid
+    ? !connected && needsLogin(sessionReason)
+    : account.live === false && needsLogin(account.checkReason)).length;
 
   const formatDate = (iso: string) => {
     if (!iso) return "—";
@@ -77,7 +86,7 @@ export function AccountsView({
         />
         <KpiCard
           label="Đang hoạt động"
-          value={liveCount > 0 ? liveCount : activeUid ? 1 : 0}
+          value={liveCount}
           subtext="Bấm Check Live để kiểm tra toàn bộ"
           icon={<CheckCircle2 className="w-5 h-5" />}
           accent="emerald"
@@ -85,7 +94,7 @@ export function AccountsView({
         <KpiCard
           label="Hết hạn / Cần quét lại"
           value={expiredCount}
-          subtext={expiredCount > 0 ? "Cần đăng nhập QR lại" : "Không có lỗi phiên"}
+          subtext={expiredCount > 0 ? "Cần đăng nhập QR lại" : "Chưa phát hiện phiên hết hạn"}
           icon={<XCircle className="w-5 h-5" />}
           accent="amber"
         />
@@ -167,6 +176,9 @@ export function AccountsView({
               ) : (
                 filtered.map((acc) => {
                   const isActive = activeUid === acc.uid;
+                  const isConnected = isActive ? connected : acc.live === true;
+                  const needsQr = isActive ? !connected && needsLogin(sessionReason) : acc.live === false && needsLogin(acc.checkReason);
+                  const connectionError = isActive ? sessionError : acc.checkError;
                   return (
                     <tr
                       key={acc.uid}
@@ -179,7 +191,7 @@ export function AccountsView({
                           <div className="relative">
                             <Avatar src={acc.avatar} name={acc.name} size="md" />
                             {isActive ? (
-                              <span className="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-emerald-500 border-2 border-[var(--card)]" />
+                              <span className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-[var(--card)] ${isConnected ? "bg-emerald-500" : needsQr ? "bg-red-500" : "bg-amber-500"}`} />
                             ) : null}
                           </div>
                           <div>
@@ -199,28 +211,30 @@ export function AccountsView({
                         <div className="flex flex-wrap items-center gap-1.5">
                           {isActive ? (
                             <Badge variant="info">
-                              <ShieldCheck className="w-3 h-3" /> Đang sử dụng
+                              <ShieldCheck className="w-3 h-3" /> Đã chọn
                             </Badge>
                           ) : null}
-                          {acc.live === true ? (
+                          {isConnected ? (
                             <Badge variant="success"><StatusIcon status="success" className="w-3 h-3" /> Live</Badge>
-                          ) : acc.live === false ? (
-                            <Badge variant="danger">{acc.checkError || "Hết hạn"}</Badge>
-                          ) : !isActive ? (
+                          ) : needsQr ? (
+                            <span title={connectionError}><Badge variant="danger">Cần đăng nhập lại</Badge></span>
+                          ) : isActive || acc.live === false ? (
+                            <span title={connectionError}><Badge variant="warning">Chưa kết nối</Badge></span>
+                          ) : (
                             <Badge>Chưa kiểm tra</Badge>
-                          ) : null}
+                          )}
                         </div>
                       </td>
                       <td className="py-3.5 px-4 text-right">
                         <div className="inline-flex items-center gap-2">
-                          {!isActive ? (
+                          {!isActive || !connected ? (
                             <Button
                               variant="secondary"
                               size="sm"
                               onClick={() => onSwitch(acc.uid)}
                               icon={<ArrowRightLeft className="w-3.5 h-3.5" />}
                             >
-                              Dùng nick này
+                              {isActive ? "Thử kết nối lại" : "Dùng nick này"}
                             </Button>
                           ) : null}
                           <Button

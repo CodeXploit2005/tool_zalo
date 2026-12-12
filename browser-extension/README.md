@@ -10,6 +10,7 @@
 
 - Đọc kho cảm xúc `localStorage` của đúng tài khoản, dựa trên ánh xạ `sh_user_ids` và UID hiện hành; không mặc định prefix 0.
 - Thử đọc kho IndexedDB cảm xúc có tên phân vùng tài khoản nhận diện được. Bố cục kho khác không được đoán bằng cách đọc tài khoản khác. Không bảo đảm đã đọc hết lịch sử.
+- Bản 1.1.1 đọc mã tin IndexedDB được Zalo đệm `#` đủ 24 ký tự, giữ UID actor từ bản đồ cảm xúc gốc và hỗ trợ bộ đếm `9k+` của Zalo. Khi nâng cấp, tải lại tiện ích trong Chrome rồi tải lại tab Zalo Web.
 - Tự nạp sau khi thay đổi tài khoản/kho localStorage, kiểm tra mỗi 20 giây. Bấm lấy thủ công để đọc lại IndexedDB khi cần.
 - Đếm UID duy nhất, không dùng tổng tim/like làm số người. Bản ghi mới hơn thay thế trạng thái của cùng tin nhắn.
 - Không đọc cookie/mật khẩu, không gửi tin nhắn, không tự mời nhóm. Mã kết nối cho phép ghi dữ liệu vào workspace, nên không chia sẻ mã.
@@ -17,6 +18,8 @@
 
 ## Nhóm ẩn và điện thoại
 
-Nhóm chỉ trưởng/phó được nhắn: có thể ghi nhận thành viên qua danh sách cảm xúc Web thực sự cung cấp. Không có căn cứ để hứa lấy toàn bộ thành viên không tương tác hoặc danh tính Zalo không trả.
+Sau khi điện thoại hoàn tất **Đồng bộ tin nhắn sang thiết bị này**, hãy mở đúng tài khoản đó trên Zalo Web, mở tiện ích và bấm **Lấy dữ liệu tài khoản này**. Tự nạp cũng kiểm tra lại kho cảm xúc IndexedDB, vì đồng bộ điện thoại có thể cập nhật kho này mà không đổi localStorage.
+
+Với nhóm ẩn, bridge chỉ thêm UID người thả cảm xúc mà Zalo Web thực sự lưu và trả về. Đây là những người đã tương tác, không phải danh sách đầy đủ thành viên; nó không thể tự suy ra người chưa nói/chưa thả cảm xúc hoặc những UID Zalo không cung cấp. Ảnh tiến độ chuẩn bị dữ liệu chưa xác nhận quá trình đã hoàn tất hay kho cảm xúc đã có actor cũ.
 
 Giao diện tool có bố cục gọn cho điện thoại. Tiện ích chạy trên Chrome máy tính; Chrome điện thoại không chạy tiện ích Chrome desktop. Máy tính cần tiếp tục chạy để nhận dữ liệu. `localhost:3000` trên điện thoại trỏ tới điện thoại, không phải máy tính. Việc mở máy chủ cho điện thoại truy cập cần cấu hình địa chỉ và bảo vệ truy cập riêng; gói này chưa tự công khai máy chủ ra Internet.

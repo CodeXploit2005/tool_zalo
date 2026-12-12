@@ -3,9 +3,15 @@ const automatic = document.getElementById("automatic");
 const status = document.getElementById("status");
 const show = (result) => {
     status.dataset.ok = String(Boolean(result?.ok));
-    status.textContent = result?.ok
-        ? `Đã nạp tài khoản ${result.accountUid}\n${result.reactorUids} UID cảm xúc • ${result.groups} nhóm • ${result.messageSnapshots} bản ghi`
-        : result?.error || "Chưa lấy dữ liệu.";
+    if (!result?.ok) {
+        status.textContent = result?.error || "Chưa lấy dữ liệu.";
+        return;
+    }
+    const coverage = result.coverage;
+    const storage = coverage
+        ? `\nKho cảm xúc: local ${coverage.localStorageRows || 0} • IndexedDB ${coverage.indexedDbRows || 0}${coverage.indexedDbSupported ? "" : " (chưa đọc được)"}${coverage.truncated ? " • chạm giới hạn đọc" : ""}${coverage.errors?.length ? ` • ${coverage.errors.length} lỗi đọc` : ""}`
+        : "";
+    status.textContent = `Đã nạp tài khoản ${result.accountUid}\n${result.reactorUids} UID cảm xúc • ${result.groups} nhóm • ${result.messageSnapshots} bản ghi${storage}\nChỉ gồm người Zalo Web cung cấp; không phải toàn bộ roster nhóm.`;
 };
 const settings = await chrome.storage.local.get(["pairingCode", "automatic", "lastResult"]);
 code.value = settings.pairingCode || "";

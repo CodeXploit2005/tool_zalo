@@ -1,10 +1,9 @@
 "use client";
 
-import React, { useMemo, useRef, useState } from "react";
+import React, { useMemo, useState } from "react";
 import {
   Search,
   Download,
-  Upload,
   ShieldCheck,
   Phone,
   Radio,
@@ -18,7 +17,7 @@ import {
   StopCircle,
   Smartphone,
 } from "lucide-react";
-import { MultiScanStatus, RealtimeStatus, ZaloGroup, ZaloMember } from "@/types/zalo";
+import { MultiScanStatus, PhoneSyncStatus, RealtimeStatus, ZaloGroup, ZaloMember, ZdbSyncStatus } from "@/types/zalo";
 import { StatusIcon } from "@/components/ui/StatusIcon";
 import { Card } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
@@ -28,6 +27,7 @@ import { SearchableGroupSelect } from "@/components/ui/SearchableGroupSelect";
 import { Select } from "@/components/ui/Select";
 import { TableSkeleton } from "@/components/ui/Skeleton";
 import { EmptyState } from "@/components/ui/EmptyState";
+import { ManagedWebSync } from "@/components/views/ManagedWebSync";
 import { downloadCsv, filterByKeyword, maskString } from "@/lib/utils";
 
 export function MembersView({
@@ -48,14 +48,15 @@ export function MembersView({
   onStopMultiScan,
   onLookupPhone,
   onToggleRealtime,
-  onImportRealtime,
-  onImportWebReactions,
-  onConnectWeb,
   onLoadProfiles,
+  sessionConnected,
+  sessionMessage,
   onSyncPhone,
-  syncPhoneRunning,
-  syncPhoneMessage,
-  syncPhoneCompleted,
+  onSyncZdb,
+  zdbState,
+  syncPhoneState,
+  syncSubmitting,
+  accountUid,
   onAction,
 }: {
   groups: ZaloGroup[];
@@ -75,19 +76,32 @@ export function MembersView({
   onStopMultiScan: () => void;
   onLookupPhone: (phone: string) => Promise<void>;
   onToggleRealtime: () => void;
-  onImportRealtime: () => void;
-  onImportWebReactions: (records: string) => Promise<void>;
-  onConnectWeb: () => void;
   onLoadProfiles: () => void;
-  onSyncPhone: () => void;
-  syncPhoneRunning: boolean;
-  syncPhoneMessage: string;
-  syncPhoneCompleted: boolean;
+  sessionConnected: boolean;
+  sessionMessage: string;
+  onSyncPhone: (days: number) => void;
+  onSyncZdb: () => void;
+  zdbState: ZdbSyncStatus;
+  syncPhoneState: PhoneSyncStatus;
+  syncSubmitting: "phone" | "zdb" | null;
+  accountUid?: string;
   onAction: (action: "invite" | "addfriend" | "send" | "create", uids: string[]) => void;
 }) {
-  const importInput = useRef<HTMLInputElement>(null);
-  const [importing, setImporting] = useState(false);
-  const [importError, setImportError] = useState("");
+  const [syncDays, setSyncDays] = useState(90);
+  const phoneRunning = syncPhoneState.running || syncSubmitting === "phone";
+  const zdbRunning = zdbState.running || syncSubmitting === "zdb";
+  const syncBusy = phoneRunning || zdbRunning;
+  const phoneCompleted = !phoneRunning && Boolean(syncPhoneState.syncCompleted || syncPhoneState.status === "done");
+  const zdbCompleted = !zdbRunning && Boolean(zdbState.syncCompleted || zdbState.status === "done");
+  const syncScopeCompleted = phoneCompleted && syncPhoneState.days === syncDays;
+  const zdbScopeCompleted = zdbCompleted && zdbState.grid === selectedGrid;
+  const phoneFailed = ["error", "interrupted"].includes(syncPhoneState.status);
+  const zdbFailed = ["error", "interrupted"].includes(zdbState.status);
+  const phoneProgressLabel = syncPhoneState.status === "connecting" || syncPhoneState.status === "reconnecting"
+    ? "Đang kết nối Zalo…"
+    : syncPhoneState.status === "waiting_confirm" ? "Chờ xác nhận trên ĐT…" : "Đang đồng bộ tin nhắn…";
+  const zdbProgressLabel = zdbState.status === "connecting" ? "Đang kết nối Zalo…"
+    : ["waiting_confirm", "waiting_phone", "waiting_upload"].includes(zdbState.status) ? "Chờ điện thoại gửi dữ liệu…" : "Đang đọc dữ liệu ĐT…";
   const [detail, setDetail] = useState(true);
   const [scanChat, setScanChat] = useState(true);
   const [pages, setPages] = useState(0);
@@ -141,6 +155,7 @@ export function MembersView({
 
   return (
     <div className="space-y-4 animate-page">
+      <ManagedWebSync accountUid={accountUid} grid={selectedGrid} disabled={syncBusy} />
       {/* Top Controls Card */}
       <Card className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -152,48 +167,55 @@ export function MembersView({
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="secondary" onClick={onLoadProfiles} disabled={loading || !members.length}>Tải tên & ảnh đại diện</Button>
-          <Button variant="secondary" onClick={onConnectWeb}>Kết nối Zalo Web</Button>
-          <input ref={importInput} type="file" accept=".json,.txt,application/json" className="hidden" onChange={async (event) => {
-              const file = event.target.files?.[0];
-              if (!file) return;
-              setImportError(""); setImporting(true);
-              try {
-                if (file.size > 10 * 1024 * 1024) throw new Error("Tệp tối đa 10 MB.");
-                await onImportWebReactions(await file.text());
-              } catch (error) { setImportError((error as Error).message); }
-              finally { setImporting(false); event.target.value = ""; }
-            }} />
-            <Button variant="secondary" size="sm" disabled={!selectedGrid} loading={importing} onClick={() => importInput.current?.click()} icon={<Upload className="w-3.5 h-3.5" />}>
-              Nhập cảm xúc Zalo Web
-            </Button>
+            <select aria-label="Phạm vi đồng bộ điện thoại" className="saas-input px-2 py-1.5 text-xs" value={syncDays} disabled={syncBusy} onChange={event => setSyncDays(Number(event.target.value))}>
+              <option value={30}>30 ngày gần đây</option>
+              <option value={90}>90 ngày gần đây</option>
+            </select>
             <Button
-              variant={syncPhoneCompleted ? "success" : "secondary"}
+              variant={syncScopeCompleted ? "success" : "secondary"}
               size="sm"
-              loading={syncPhoneRunning}
-              onClick={onSyncPhone}
-              icon={syncPhoneCompleted ? <StatusIcon status="success" className="text-white w-3.5 h-3.5" /> : <Smartphone className="w-3.5 h-3.5" />}
+              loading={phoneRunning}
+              disabled={!sessionConnected || zdbRunning}
+              onClick={() => onSyncPhone(syncDays)}
+              icon={syncScopeCompleted ? <StatusIcon status="success" className="text-white w-3.5 h-3.5" /> : <Smartphone className="w-3.5 h-3.5" />}
             >
-              {syncPhoneRunning ? "Đang đồng bộ..." : syncPhoneCompleted ? "Đã đồng bộ ĐT · Đồng bộ lại" : "Đồng bộ ĐT (30 ngày)"}
+              {phoneRunning ? phoneProgressLabel : syncScopeCompleted ? `Đã đồng bộ ${syncDays} ngày · Đồng bộ lại` : `Đồng bộ ĐT (${syncDays} ngày)`}
             </Button>
             <Button
               variant={realtime.active ? "danger" : "warning"}
               size="sm"
               onClick={onToggleRealtime}
+              loading={realtime.connecting}
+              disabled={syncBusy}
               icon={<Radio className="w-3.5 h-3.5" />}
             >
-              {realtime.active ? "Tắt Realtime" : "Bắt mem Realtime"}
+              {realtime.connecting ? "Đang kết nối Realtime…" : realtime.active ? "Tắt Realtime" : "Bắt mem Realtime"}
             </Button>
-            <Button variant="secondary" size="sm" onClick={onImportRealtime} disabled={realtime.count === 0}>
-              Nạp {realtime.count} UID Realtime
+            <Button variant={zdbScopeCompleted ? "success" : "secondary"} size="sm" loading={zdbRunning} disabled={!sessionConnected || !selectedGrid || phoneRunning} onClick={onSyncZdb} icon={zdbScopeCompleted ? <StatusIcon status="success" className="text-white w-3.5 h-3.5" /> : <Smartphone className="w-3.5 h-3.5" />}>
+              {zdbRunning ? zdbProgressLabel : zdbScopeCompleted ? "Đã đồng bộ ZDB · Đồng bộ lại" : "Đồng bộ ĐT (ZDB4.0)"}
             </Button>
           </div>
         </div>
-
-        {importError ? <p role="alert" className="text-xs text-red-400">{importError}</p> : null}
-        {syncPhoneMessage ? (
-          <div className={`px-3.5 py-2.5 rounded-xl border text-xs flex items-start gap-2 ${syncPhoneCompleted ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-400" : "bg-blue-600/10 border-blue-500/25 text-blue-400"}`}>
-            <StatusIcon status={syncPhoneCompleted ? "success" : "info"} />
-            <span>{syncPhoneMessage}</span>
+        {syncPhoneState.message ? (
+          <div role="status" aria-live="polite" className={`px-3.5 py-2.5 rounded-xl border text-xs flex items-start gap-2 ${phoneCompleted ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-600 dark:text-emerald-400" : phoneFailed ? "bg-red-500/10 border-red-500/25 text-red-600 dark:text-red-400" : "bg-blue-600/10 border-blue-500/25 text-blue-600 dark:text-blue-400"}`}>
+            <StatusIcon status={phoneCompleted ? "success" : phoneFailed ? "error" : "info"} />
+            <span>{syncPhoneState.message}</span>
+          </div>
+        ) : null}
+        {syncPhoneState.warning ? (
+          <div className="px-3.5 py-2.5 rounded-xl border border-amber-500/25 bg-amber-500/10 text-amber-600 dark:text-amber-400 text-xs flex items-start gap-2">
+            <StatusIcon status="warning" /><span>{syncPhoneState.warning}</span>
+          </div>
+        ) : null}
+        {zdbState.message ? (
+          <div role="status" aria-live="polite" className={`px-3.5 py-2.5 rounded-xl border text-xs flex items-start gap-2 ${zdbCompleted ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-600 dark:text-emerald-400" : zdbFailed ? "bg-red-500/10 border-red-500/25 text-red-600 dark:text-red-400" : zdbState.status === "partial" ? "bg-amber-500/10 border-amber-500/25 text-amber-600 dark:text-amber-400" : "bg-blue-600/10 border-blue-500/25 text-blue-600 dark:text-blue-400"}`}>
+            <StatusIcon status={zdbCompleted ? "success" : zdbFailed ? "error" : zdbState.status === "partial" ? "warning" : "info"} />
+            <span>{zdbState.groupName ? `${zdbState.groupName}: ` : ""}{zdbState.message}</span>
+          </div>
+        ) : null}
+        {zdbState.warning ? (
+          <div className="px-3.5 py-2.5 rounded-xl border border-amber-500/25 bg-amber-500/10 text-amber-600 dark:text-amber-400 text-xs flex items-start gap-2">
+            <StatusIcon status="warning" /><span>{zdbState.warning}</span>
           </div>
         ) : null}
 
@@ -296,6 +318,7 @@ export function MembersView({
         ) : null}
       </Card>
 
+      {!sessionConnected && sessionMessage ? <div role="status" className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-500">{sessionMessage} Dữ liệu đã lưu vẫn có thể xem; muốn quét mới, hãy đăng nhập lại.</div> : null}
       {/* Members Table Card */}
       <Card className="p-0 overflow-hidden">
         <div className="p-5 border-b border-[var(--border)] space-y-3">
@@ -428,6 +451,7 @@ export function MembersView({
                               {m.uid}
                             </p>
                             <p className="sm:hidden mt-1 text-[11px] text-[var(--text-secondary)] break-words">{m.groupName || ""}</p>
+                            {m.membershipEvidence === "observed" ? <p className="mt-1 text-[11px] text-[var(--text-secondary)]">Từng tương tác · chưa xác minh còn trong nhóm</p> : null}
                             <p className="sm:hidden mt-1 text-[11px] text-blue-400">{m.isAdmin ? "Quản trị viên" : m.fromReaction ? "Có UID từ cảm xúc" : m.fromChat ? "Có UID từ tin nhắn" : "Thành viên"}</p>
                           </div>
                         </div>

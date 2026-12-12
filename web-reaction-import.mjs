@@ -26,7 +26,7 @@ export function parseWebReactions(input, { grid = "", selfUid = "" } = {}) {
         for (const [rawUid, icons] of Object.entries(row.reactions)) {
             const uid = normalizeUid(rawUid === "0" ? selfUid : rawUid);
             if (!uid || !icons || typeof icons !== "object" || Array.isArray(icons)) continue;
-            const valid = Object.entries(icons).some(([type, count]) => /^\d+$/.test(type) && typeof count === "number" && Number.isFinite(count) && count > 0);
+            const valid = Object.entries(icons).some(([type, count]) => /^\d+$/.test(type) && ((typeof count === "number" && Number.isFinite(count) && count > 0) || count === "9k+"));
             if (!valid) continue;
             if (!group.members.has(uid)) group.members.set(uid, {
                 uid, name: "", zaloName: "", avatar: "", isAdmin: false,

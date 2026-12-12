@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { RefreshCw, QrCode, Sun, Moon, Bell, ChevronRight, LogOut, ChevronDown, Check, UserPlus, Menu } from "lucide-react";
 import { ActivityEntry, MeResponse, NavSection, ZaloAccount } from "@/types/zalo";
 import { NAV_ITEMS } from "./Sidebar";
@@ -39,7 +39,37 @@ export function Header({
 }) {
   const [notifOpen, setNotifOpen] = useState(false);
   const [accOpen, setAccOpen] = useState(false);
+  const accountMenu = useRef<HTMLDivElement>(null);
   const currentNav = NAV_ITEMS.find((n) => n.id === section);
+  const selectedAccount = accounts.find((account) => account.uid === me?.uid);
+  const accountName = me?.name || selectedAccount?.name;
+  const checkingConnection = loadingMe && !me?.loggedIn;
+  const needsLogin = ["session_restore_failed", "not_logged_in", "wrong_account"].includes(me?.reason || "");
+  const connectionLabel = checkingConnection
+    ? "Đang kiểm tra kết nối…"
+    : me?.loggedIn
+    ? "Đã kết nối"
+    : needsLogin
+    ? "Cần đăng nhập lại"
+    : me?.uid || me?.error
+    ? "Kết nối gián đoạn"
+    : "Chưa đăng nhập";
+
+  useEffect(() => {
+    if (!accOpen) return;
+    const closeOutside = (event: PointerEvent) => {
+      if (!accountMenu.current?.contains(event.target as Node)) setAccOpen(false);
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setAccOpen(false);
+    };
+    document.addEventListener("pointerdown", closeOutside);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOutside);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [accOpen]);
 
   const uidDisplay = me?.uid ? (maskSensitive ? maskString(me.uid, 4, 3) : me.uid) : "—";
   const phoneDisplay = me?.phone ? (maskSensitive ? maskString(me.phone, 3, 3) : me.phone) : "—";
@@ -70,34 +100,37 @@ export function Header({
 
       {/* Right: Multi-Account Switcher + Actions */}
       <div className="flex items-center gap-2 shrink-0">
-        <div className="relative">
+        <div className="relative" ref={accountMenu}>
           <button
             type="button"
             onClick={() => setAccOpen((v) => !v)}
             className="flex items-center gap-2.5 px-2.5 py-1 rounded-xl bg-[var(--card-elevated)] border border-[var(--border)] hover:border-[var(--border-strong)] transition-colors text-left"
             title="Chuyển đổi hoặc quản lý nhiều tài khoản"
+            aria-expanded={accOpen}
+            aria-controls="account-menu"
           >
             <div className="relative">
-              <Avatar src={me?.avatar} name={me?.name || "Z"} size="sm" />
+              <Avatar src={me?.avatar || selectedAccount?.avatar} name={accountName || "Z"} size="sm" />
               <span
                 className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-[var(--card)] ${
-                  me?.loggedIn ? "bg-emerald-500" : "bg-red-500"
+                  me?.loggedIn ? "bg-emerald-500" : checkingConnection ? "bg-slate-400" : needsLogin ? "bg-red-500" : "bg-amber-500"
                 }`}
+                title={connectionLabel}
               />
             </div>
             <div className="hidden md:block leading-tight pr-1">
               <p className="text-xs font-semibold text-[var(--text-primary)] max-w-[140px] truncate">
-                {me?.loggedIn ? me.name : "Chưa đăng nhập"}
+                {accountName || connectionLabel}
               </p>
               <p className="text-[10.5px] text-[var(--text-secondary)] font-mono">
-                {me?.loggedIn ? `${uidDisplay} • ${phoneDisplay}` : `${accounts.length} tài khoản đã lưu`}
+                {me?.loggedIn ? `${uidDisplay} • ${phoneDisplay}` : (me?.uid || checkingConnection) ? connectionLabel : `${accounts.length} tài khoản đã lưu`}
               </p>
             </div>
             <ChevronDown className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
           </button>
 
           {accOpen ? (
-            <div className="fixed left-3 right-3 top-[68px] sm:absolute sm:left-auto sm:right-0 sm:top-auto sm:mt-2 sm:w-80 saas-card border border-[var(--border-strong)] p-3 z-50 animate-page shadow-xl">
+            <div id="account-menu" className="fixed left-3 right-3 top-[68px] sm:absolute sm:left-auto sm:right-0 sm:top-auto sm:mt-2 sm:w-80 saas-card border border-[var(--border-strong)] p-3 z-50 animate-page shadow-xl">
               <div className="flex items-center justify-between pb-2 mb-2 border-b border-[var(--border)]">
                 <span className="text-xs font-semibold text-[var(--text-primary)]">
                   Tài khoản Zalo ({accounts.length})
@@ -114,6 +147,25 @@ export function Header({
                   Thêm QR
                 </Button>
               </div>
+
+              {me && !me.loggedIn && (me.uid || me.error) ? (
+                <div className="mb-2 rounded-lg bg-amber-500/10 p-2.5 text-xs" role="status">
+                  <p className="font-medium text-amber-600 dark:text-amber-400">{connectionLabel}</p>
+                  <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
+                    {me.error || "Tài khoản vẫn được lưu. Thử kết nối lại để kiểm tra phiên Zalo."}
+                  </p>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    className="mt-2"
+                    loading={loadingMe}
+                    onClick={needsLogin ? () => { setAccOpen(false); onOpenQr(); } : onRefresh}
+                    icon={needsLogin ? <QrCode className="w-3.5 h-3.5" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                  >
+                    {needsLogin ? "Đăng nhập lại QR" : "Thử kết nối lại"}
+                  </Button>
+                </div>
+              ) : null}
 
               {accounts.length === 0 ? (
                 <p className="text-xs text-[var(--text-secondary)] py-4 text-center">
@@ -137,15 +189,22 @@ export function Header({
                           onClick={() => {
                             setAccOpen(false);
                             if (!isActive) onSwitchAccount(acc.uid);
+                            else if (!me?.loggedIn) onRefresh();
                           }}
+                          disabled={isActive && loadingMe}
+                          title={isActive && !me?.loggedIn ? "Thử kết nối lại tài khoản đã chọn" : undefined}
                           className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
                         >
                           <Avatar src={acc.avatar} name={acc.name} size="sm" />
                           <div className="min-w-0 flex-1">
                             <p className="text-xs font-semibold text-[var(--text-primary)] truncate">{acc.name}</p>
-                            <p className="text-[10.5px] text-[var(--text-secondary)] font-mono truncate">{acc.uid}</p>
+                            <p className="text-[10.5px] text-[var(--text-secondary)] font-mono truncate">{maskSensitive ? maskString(acc.uid, 4, 3) : acc.uid}</p>
                           </div>
-                          {isActive ? <Check className="w-3.5 h-3.5 text-blue-500 shrink-0" /> : null}
+                          {isActive ? (
+                            <span title={me?.loggedIn ? "Đang kết nối" : "Tài khoản đã chọn"}>
+                              {me?.loggedIn ? <Check className="w-3.5 h-3.5 text-blue-500 shrink-0" /> : <RefreshCw className="w-3.5 h-3.5 text-amber-500 shrink-0" />}
+                            </span>
+                          ) : null}
                         </button>
                         <button
                           type="button"

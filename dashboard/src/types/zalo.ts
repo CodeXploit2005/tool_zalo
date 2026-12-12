@@ -16,6 +16,7 @@ export interface ZaloAccount {
   savedAt: string;
   live?: boolean;
   checkError?: string;
+  checkReason?: string;
 }
 
 export interface MeResponse {
@@ -26,6 +27,7 @@ export interface MeResponse {
   avatar?: string;
   savedAt?: string;
   error?: string;
+  reason?: string;
   accounts?: ZaloAccount[];
 }
 
@@ -45,6 +47,8 @@ export interface ZaloGroup {
   isHidden: boolean;
   isReadOnly?: boolean;
   hasImportedReactions?: boolean;
+  hasSavedActivity?: boolean;
+  activityUpdatedAt?: string;
   isAdmin: boolean;
   link: string;
   ownerUid?: string;
@@ -69,6 +73,8 @@ export interface ZaloMember {
   fromChat: boolean;
   fromReaction?: boolean;
   reactionSource?: string;
+  sources?: string[];
+  membershipEvidence?: "current" | "observed";
   reactionMessageIds?: string[];
   groupId?: string;
   fromBoard?: boolean;
@@ -102,9 +108,28 @@ export interface MultiScanStatus {
 
 export interface RealtimeStatus {
   active: boolean;
+  connecting?: boolean;
   count: number;
   error: string | null;
   members: ZaloMember[];
+}
+
+export interface PhoneSyncStatus {
+  running: boolean;
+  status: string;
+  message: string;
+  accountUid?: string;
+  startedAt?: string;
+  completedAt?: string;
+  syncCompleted?: boolean;
+  warning?: string;
+  error?: string | null;
+  days?: number;
+}
+
+export interface ZdbSyncStatus extends PhoneSyncStatus {
+  grid?: string;
+  groupName?: string;
 }
 
 export interface ActivityEntry {
