@@ -28,6 +28,14 @@ Quét QR bằng đúng tài khoản đã chọn, mở nhóm và danh sách cảm
 
 Kiểm tra tự động: `node --test *.test.mjs browser-extension/exporter.test.mjs` và `npm run build:ui`. Việc lấy đủ 5 UID QT8 từ tài khoản thật vẫn cần kiểm chứng sau khi đăng nhập.
 
+### Triển khai Render
+
+Dùng thư mục gốc repository (để trống Root Directory), Build Command `npm ci && npm --prefix dashboard ci && npm run build:ui`, Start Command `npm start`. Lệnh này chạy backend nội bộ cổng 3456 trước, rồi chạy giao diện trên cổng `PORT` của Render.
+
+Trong Environment, đặt `SESSION_SECRET` là một khóa ngẫu nhiên cố định ít nhất 32 ký tự; giữ nguyên khóa giữa các lần triển khai để đọc lại phiên đã mã hóa. Có thể tạo khóa trên máy riêng bằng `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`. Không đưa khóa vào Git hoặc gửi qua tin nhắn. Đặt `ZALO_DATA_DIR` vào đường dẫn disk bền vững nếu dịch vụ có disk.
+
+Sau triển khai, `/api/health` phải trả JSON có `ok: true`, `/api/accounts` phải trả JSON thay vì HTTP 500. Nếu giao diện mở được nhưng API lỗi, xem backend log và kiểm tra Start Command cùng `SESSION_SECRET`. Tính năng cửa sổ Zalo Web riêng cần Chrome/Edge trên máy chủ; bản Render chưa cấu hình trình duyệt sẽ báo không hỗ trợ, vẫn có thể dùng tính năng này trên máy local.
+
 ## 2. Đăng nhập (1 lần)
 
 ```bash

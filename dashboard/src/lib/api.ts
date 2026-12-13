@@ -1,3 +1,5 @@
+import { readApiJson } from './api-response.mjs';
+
 function getWorkspaceId(): string {
   if (typeof window === "undefined") return "ssr";
   const key = "zalo_workspace_id";
@@ -20,14 +22,14 @@ function getWorkspaceId(): string {
 export async function apiFetch<T>(url: string, opts: RequestInit = {}): Promise<T> {
   const wid = getWorkspaceId();
   const res = await fetch(url, {
+    ...opts,
     headers: {
       "Content-Type": "application/json",
       "X-Workspace-Id": wid,
       ...(opts.headers || {}),
     },
-    ...opts,
   });
-  const data = await res.json();
+  const data = await readApiJson(res);
   if (!res.ok) {
     if (res.status === 401 && typeof window !== "undefined") {
       const queryAccount = new URL(url, window.location.origin).searchParams.get("accountUid");
@@ -55,7 +57,7 @@ export async function uploadRawFile(file: File): Promise<{ fileId: string; name:
     },
     body: file,
   });
-  const data = await res.json();
+  const data = await readApiJson(res);
   if (!res.ok) {
     throw new Error(data?.error || `Lỗi tải tệp (${res.status})`);
   }
