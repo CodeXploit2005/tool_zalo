@@ -30,6 +30,15 @@ import { EmptyState } from "@/components/ui/EmptyState";
 import { ManagedWebSync } from "@/components/views/ManagedWebSync";
 import { downloadCsv, filterByKeyword, maskString } from "@/lib/utils";
 
+const icons: Record<number, string> = { 5: "❤️ Tim", 3: "👍 Thích", 0: "😆 Haha", 32: "😮 Wow", 2: "😢 Buồn", 20: "😡 Giận", 8: "😘 Hôn", 7: "😂 Cười ra nước mắt" };
+const iconLabel = (type: number) => icons[type] || `Mã ${type}`;
+function activityLabel(m: ZaloMember) {
+  return m.fromReaction ? (m.fromChat ? "Chat và cảm xúc" : "Chỉ cảm xúc") : m.fromChat ? "Chỉ chat" : "";
+}
+function reactionLabel(m: ZaloMember) {
+  return m.reactionTypes?.map(iconLabel).join(" · ") || (m.fromReaction ? "Chưa rõ loại" : "");
+}
+
 export function MembersView({
   groups,
   members,
@@ -97,6 +106,13 @@ export function MembersView({
   const zdbScopeCompleted = zdbCompleted && zdbState.grid === selectedGrid;
   const phoneFailed = ["error", "interrupted"].includes(syncPhoneState.status);
   const zdbFailed = ["error", "interrupted"].includes(zdbState.status);
+  const zdbHasNoReactionRecords = (zdbState.report?.targetFiles || 0) > 0 && zdbState.report?.reactorUids === 0;
+  const zdbMessage = zdbHasNoReactionRecords
+    ? `Đã đọc ZDB: ${zdbState.report?.rows ?? 0} bản ghi, nhận diện ${zdbState.report?.senderUids ?? 0} UID người gửi và chưa nhận diện UID cảm xúc.`
+    : zdbState.message;
+  const zdbWarning = zdbState.warning && zdbHasNoReactionRecords
+    ? `Gói ZDB này không có bản ghi cảm xúc được nhận diện kèm UID. Muốn lấy UID người thả cảm xúc cũ, hãy dùng mục “Cảm xúc từ Zalo Web” phía trên.`
+    : zdbState.warning;
   const phoneProgressLabel = syncPhoneState.status === "connecting" || syncPhoneState.status === "reconnecting"
     ? "Đang kết nối Zalo…"
     : syncPhoneState.status === "waiting_confirm" ? "Chờ xác nhận trên ĐT…" : "Đang đồng bộ tin nhắn…";
@@ -108,15 +124,39 @@ export function MembersView({
   const [phoneInput, setPhoneInput] = useState("");
   const [lookingUp, setLookingUp] = useState(false);
   const [search, setSearch] = useState("");
-  const [roleFilter, setRoleFilter] = useState<"all" | "no_admin" | "chat_only" | "reaction_only" | "board_only" | "link_only">("all");
+  const [roleFilter, setRoleFilter] = useState<string>("all");
+  const [iconFilter, setIconFilter] = useState<string>("all");
+  const stats = useMemo(() => {
+    const counts = new Map<number, number>();
+    let chat = 0, reactions = 0, both = 0, unknown = 0;
+    for (const m of members) {
+      if (m.fromChat && m.fromReaction) both++;
+      else if (m.fromChat) chat++;
+      else if (m.fromReaction) reactions++;
+      if (m.fromReaction && !m.reactionTypes?.length) unknown++;
+      for (const type of new Set(m.reactionTypes)) counts.set(type, (counts.get(type) || 0) + 1);
+    }
+    return { chat, reactions, both, unknown, counts };
+  }, [members]);
+  const iconOptions = [
+    {value: "all", label: "Mọi biểu cảm"},
+    ...Array.from(stats.counts, ([type, count]) => ({value: String(type), label: `${iconLabel(type)} (${count})`})),
+    {value: "unknown", label: `Chưa rõ loại (${stats.unknown})`},
+  ];
+  const activeIcon = iconOptions.some(o => o.value === iconFilter) ? iconFilter : "all";
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(15);
 
   const filtered = useMemo(() => {
     const byRole = members.filter((m) => {
       if (roleFilter === "no_admin" && m.isAdmin) return false;
-      if (roleFilter === "chat_only" && !m.fromChat) return false;
-      if (roleFilter === "reaction_only" && !m.fromReaction) return false;
+      if (activeIcon === "unknown" && (!m.fromReaction || m.reactionTypes?.length)) return false;
+      if (activeIcon !== "all" && activeIcon !== "unknown" && !m.reactionTypes?.includes(Number(activeIcon))) return false;
+      if (roleFilter === "chat" && !m.fromChat) return false;
+      if (roleFilter === "reaction" && !m.fromReaction) return false;
+      if (roleFilter === "chat_only" && (!m.fromChat || m.fromReaction)) return false;
+      if (roleFilter === "reaction_only" && (!m.fromReaction || m.fromChat)) return false;
+      if (roleFilter === "both" && !(m.fromReaction && m.fromChat)) return false;
       if (roleFilter === "board_only" && !m.fromBoard) return false;
       if (roleFilter === "link_only" && !m.fromLink) return false;
       return true;
@@ -127,7 +167,7 @@ export function MembersView({
       (m) => `${m.name || ""} ${m.zaloName || ""} ${m.groupName || ""}`,
       (m) => m.uid
     );
-  }, [members, search, roleFilter]);
+  }, [members, search, roleFilter, activeIcon]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const safePage = Math.min(page, totalPages);
@@ -148,8 +188,8 @@ export function MembersView({
   const handleExport = () => {
     downloadCsv(
       "members.csv",
-      ["uid", "name", "zalo_name", "group_name", "is_admin", "from_chat", "from_reaction", "avatar"],
-      filtered.map((m) => [m.uid, m.name, m.zaloName, m.groupName || "", m.isAdmin ? 1 : 0, m.fromChat ? 1 : 0, m.fromReaction ? 1 : 0, m.avatar || ""])
+      ["uid", "name", "zalo_name", "group_name", "is_admin", "from_chat", "from_reaction", "avatar", "activity", "reaction_types"],
+      filtered.map((m) => [m.uid, m.name, m.zaloName, m.groupName || "", m.isAdmin ? 1 : 0, m.fromChat ? 1 : 0, m.fromReaction ? 1 : 0, m.avatar || "", activityLabel(m), reactionLabel(m)])
     );
   };
 
@@ -207,15 +247,15 @@ export function MembersView({
             <StatusIcon status="warning" /><span>{syncPhoneState.warning}</span>
           </div>
         ) : null}
-        {zdbState.message ? (
+        {zdbMessage ? (
           <div role="status" aria-live="polite" className={`px-3.5 py-2.5 rounded-xl border text-xs flex items-start gap-2 ${zdbCompleted ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-600 dark:text-emerald-400" : zdbFailed ? "bg-red-500/10 border-red-500/25 text-red-600 dark:text-red-400" : zdbState.status === "partial" ? "bg-amber-500/10 border-amber-500/25 text-amber-600 dark:text-amber-400" : "bg-blue-600/10 border-blue-500/25 text-blue-600 dark:text-blue-400"}`}>
             <StatusIcon status={zdbCompleted ? "success" : zdbFailed ? "error" : zdbState.status === "partial" ? "warning" : "info"} />
-            <span>{zdbState.groupName ? `${zdbState.groupName}: ` : ""}{zdbState.message}</span>
+            <span>{zdbState.groupName ? `${zdbState.groupName}: ` : ""}{zdbMessage}</span>
           </div>
         ) : null}
-        {zdbState.warning ? (
+        {zdbWarning ? (
           <div className="px-3.5 py-2.5 rounded-xl border border-amber-500/25 bg-amber-500/10 text-amber-600 dark:text-amber-400 text-xs flex items-start gap-2">
-            <StatusIcon status="warning" /><span>{zdbState.warning}</span>
+            <StatusIcon status="warning" /><span>{zdbWarning}</span>
           </div>
         ) : null}
 
@@ -322,6 +362,10 @@ export function MembersView({
       {/* Members Table Card */}
       <Card className="p-0 overflow-hidden">
         <div className="p-5 border-b border-[var(--border)] space-y-3">
+          {members.length > 0 && <div className="text-sm leading-6">
+            <strong>{stats.chat + stats.reactions + stats.both} UID tương tác</strong> · Chỉ chat {stats.chat} · Chỉ cảm xúc {stats.reactions} · Cả hai {stats.both}
+            <p className="text-xs text-[var(--text-secondary)]">Theo dữ liệu đã ghi nhận. Lịch sử có thể thiếu hoặc gồm cảm xúc từng được thả rồi gỡ.</p>
+          </div>}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2.5 flex-1">
               <div className="relative flex-1 min-w-[200px] max-w-xs">
@@ -348,13 +392,17 @@ export function MembersView({
                 options={[
                   { value: "all", label: "Hiển thị tất cả" },
                   { value: "no_admin", label: "Bỏ Admin (chỉ lấy thành viên)" },
-                  { value: "chat_only", label: "Từ lịch sử chat / hệ thống" },
-                  { value: "reaction_only", label: "Người thả cảm xúc đã nhận" },
+                  { value: "chat", label: "Có gửi tin nhắn" },
+                  { value: "reaction", label: "Có thả cảm xúc" },
+                  { value: "chat_only", label: "Chỉ chat" },
+                  { value: "reaction_only", label: "Chỉ thả cảm xúc" },
+                  { value: "both", label: "Vừa chat vừa thả cảm xúc" },
                   { value: "board_only", label: "Từ Bảng tin / Bình chọn" },
                   { value: "link_only", label: "Từ Link mời nhóm" },
                 ]}
               />
 
+              <Select value={activeIcon} options={iconOptions} className="w-full sm:w-auto min-w-[170px]" onChange={val => { setIconFilter(val); setPage(1); }} />
               {scanMeta ? (
                 <span className="text-xs text-[var(--text-secondary)]">
                   {scanMeta.groupName}: {members.length}/{scanMeta.totalMember}
@@ -452,7 +500,8 @@ export function MembersView({
                             </p>
                             <p className="sm:hidden mt-1 text-[11px] text-[var(--text-secondary)] break-words">{m.groupName || ""}</p>
                             {m.membershipEvidence === "observed" ? <p className="mt-1 text-[11px] text-[var(--text-secondary)]">Từng tương tác · chưa xác minh còn trong nhóm</p> : null}
-                            <p className="sm:hidden mt-1 text-[11px] text-blue-400">{m.isAdmin ? "Quản trị viên" : m.fromReaction ? "Có UID từ cảm xúc" : m.fromChat ? "Có UID từ tin nhắn" : "Thành viên"}</p>
+                            <p className="sm:hidden mt-1 text-[11px] text-blue-400">{[m.isAdmin && "Quản trị viên", activityLabel(m)].filter(Boolean).join(" · ") || "Thành viên"}</p>
+                            {m.fromReaction && <p className="mt-1 text-xs text-[var(--text-secondary)]">{reactionLabel(m)}</p>}
                           </div>
                         </div>
                       </td>
@@ -463,7 +512,7 @@ export function MembersView({
                             <Crown className="w-3 h-3" /> Quản trị viên
                           </Badge>
                         ) : m.fromReaction ? (
-                          <Badge variant="info">{m.reactionSource === "zalo_web" ? "Cảm xúc từ Zalo Web" : "Cảm xúc (tim / like / emoji)"}</Badge>
+                          <Badge variant="info">{activityLabel(m)}</Badge>
                         ) : m.fromBoard ? (
                           <Badge variant="info">Bảng tin / Poll</Badge>
                         ) : m.fromLink ? (
@@ -475,7 +524,7 @@ export function MembersView({
                         ) : (
                           <Badge>Thành viên</Badge>
                         )}
-                        {m.isAdmin && m.fromReaction ? <Badge variant="info">Cảm xúc</Badge> : null}
+                        {m.isAdmin && activityLabel(m) ? <Badge variant="info">{activityLabel(m)}</Badge> : null}
                       </td>
                     </tr>
                   );

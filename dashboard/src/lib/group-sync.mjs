@@ -4,8 +4,14 @@
  * @returns {T[]}
  */
 export function mergeGroupActivity(live,saved,{allowSavedOnly=false}={}){
- const previous=new Map(saved.map(group=>[group.grid,group]));
- const result=live.map(group=>{const old=previous.get(group.grid);return old&&(!old.ownerUid||!group.ownerUid||old.ownerUid===group.ownerUid)?{...old,...group, activityUpdatedAt:[old.activityUpdatedAt,group.activityUpdatedAt].filter(Boolean).sort().at(-1), hasSavedActivity:old.hasSavedActivity||group.hasSavedActivity, hasImportedReactions:old.hasImportedReactions||group.hasImportedReactions}:group;});
- if(allowSavedOnly){const seen=new Set(live.map(group=>group.grid));for(const group of saved)if(!seen.has(group.grid))result.push(group);}
+ const previousByGrid=new Map();
+ for(const group of saved){const rows=previousByGrid.get(group.grid)||[];rows.push(group);previousByGrid.set(group.grid,rows);}
+ const result=live.map(group=>{
+  const candidates=previousByGrid.get(group.grid)||[];
+  const old=(group.ownerUid?candidates.find(item=>item.ownerUid===group.ownerUid):undefined)
+   ||candidates.find(item=>!item.ownerUid||!group.ownerUid);
+  return old?{...old,...group,activityUpdatedAt:[old.activityUpdatedAt,group.activityUpdatedAt].filter(Boolean).sort().at(-1),hasSavedActivity:old.hasSavedActivity||group.hasSavedActivity,hasImportedReactions:old.hasImportedReactions||group.hasImportedReactions}:group;
+ });
+ if(allowSavedOnly){const seen=new Set(live.map(group=>group.grid));for(const group of saved)if(!seen.has(group.grid)){result.push(group);seen.add(group.grid);}}
  return result;
 }

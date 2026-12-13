@@ -14,7 +14,7 @@ export function collectPhoneActivity(conversations,{accountUid,fromMs,days,group
    const names=new Map(),uids=new Set();extractIdsFromMessage(message,names,uids);
    for(const uid of uids){
     const key=`${grid}_${uid}`,previous=rows.get(key);
-    rows.set(key,{...previous,uid,accountUid:String(accountUid),groupId:grid,groupName:grid,name:names.get(uid)||previous?.name||'',zaloName:names.get(uid)||previous?.zaloName||'',isAdmin:false,fromChat:true,lastSeen:'Đồng bộ ĐT'});
+    rows.set(key,{...previous,uid,accountUid:String(accountUid),groupId:grid,groupName:grid,name:names.get(uid)||previous?.name||'',zaloName:names.get(uid)||previous?.zaloName||'',isAdmin:false,fromChat:uid===sender||Boolean(previous?.fromChat),lastSeen:'Đồng bộ ĐT'});
    }
   }
  }

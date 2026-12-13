@@ -87,9 +87,16 @@ export class Zalo {async login(credentials){
  fs.mkdirSync(directory);
  for(const uid of ['111','222','333'])fs.writeFileSync(path.join(directory,uid+'.json'),JSON.stringify({uid,imei:'fixture',userAgent:uid,cookies:[{key:'fixture',value:'test-only'}],name:'Fixture '+uid}));
  fs.writeFileSync(path.join(directory,'_active.txt'),'222');
+ const oldZdbStatusDirectory=path.join(directory,'activity','222');
+ fs.mkdirSync(oldZdbStatusDirectory,{recursive:true});
+ fs.writeFileSync(path.join(oldZdbStatusDirectory,'zdb_status.json'),JSON.stringify({running:false,status:'partial',accountUid:'222',warning:'Dữ liệu điện thoại đã nhận và đọc xong, nhưng chưa tìm thấy UID cảm xúc của nhóm trong định dạng được hỗ trợ.',report:{targetFiles:1,reactorUids:0}}));
  server=await launch(root,registerFile);
  const headers={'X-Workspace-Id':wid,'Content-Type':'application/json'};
  const send=(route,body)=>fetch(server.url+route,{method:'POST',headers,body:JSON.stringify(body)});
+ let oldZdbResponse=await fetch(server.url+'/api/sync-zdb/status?accountUid=222',{headers});
+ let oldZdb=await oldZdbResponse.json();
+ assert.match(oldZdb.warning,/Cảm xúc từ Zalo Web/,'Legacy persisted ZDB warnings are refreshed from the report');
+ assert.doesNotMatch(oldZdb.warning,/định dạng được hỗ trợ/);
 
  const concurrent=await Promise.all([send('/api/sync-phone',{accountUid:'111',days:90}),send('/api/sync-phone',{accountUid:'111',days:90})]);
  assert.deepEqual(concurrent.map(response=>response.status).sort(),[202,409],'Only one phone job may be created while connection verification is pending');

@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // @ts-nocheck
 import http from "node:http";
+import { invalidateCatalog, readCatalog } from "./catalog-cache.mjs";
+import { isUpstreamRateLimit } from "./upstream-rate-limit.mjs";
 import {requestZdbSnapshot,downloadTransfer,resolveMobileIds} from './zdb-transfer.mjs';
 import {decryptZdbKey,decryptZdb,unpackZdb,verifyZdbDownload} from './zdb-codec.mjs';
 import {inspectZdbEntries,groupToken} from './zdb-inspect.mjs';
@@ -17,7 +19,8 @@ import { createPairingCode, verifyPairingCode } from "./web-activity-pairing.mjs
 import { parseWebReactions } from "./web-reaction-import.mjs";
 import { isCloudHistoryEnd, describeCloudHistory } from "./scan-diagnostics.mjs";
 import { pullReactionHistory } from "./reaction-history.mjs";
-import { reactionEvidence } from "./reaction-evidence.mjs";
+import { reactionEvidence, mergeActivity, addUniqueMember } from "./reaction-evidence.mjs";
+import { normalizeMultiScanTargets } from "./multi-scan-targets.mjs";
 import { ManagedZaloSession } from "./managed-zalo-session.mjs";
 import { trackConnection, connectionSnapshot, ensureListenerStarted, ensureConnection, stopListenerSafely, syncWithConnection } from "./sync-connection.mjs";
 import { extractIdsFromMessage, normalizeUid } from "./member-activity.mjs";
@@ -120,7 +123,7 @@ function activityEntriesFor(ws, uid = ws.activeUid) {
     for (const member of readAccountActivity(ws.sessionsDir, uid).members) {
         const key = `${member.groupId}_${member.uid}`;
         const previous = merged.get(key);
-        merged.set(key, { ...member, ...previous, accountUid: String(uid), fromReaction: true, reactionSource: "zalo_web", reactionMessageIds: member.reactionMessageIds });
+        merged.set(key, { ...member, ...previous, ...mergeActivity(previous, member), accountUid: String(uid) });
     }
     try {
         const profiles = JSON.parse(fs.readFileSync(path.join(accountActivityPath(ws.sessionsDir, uid), "profiles.json"), "utf8"));
@@ -165,7 +168,7 @@ function savedActivityResult(ws, grid, uid = ws.activeUid) {
     const combined = new Map((previous.members || []).map(member => [String(member.uid), member]));
     for (const member of activityEntriesFor(ws, uid).values()) if (String(member.groupId || member.groupName) === String(grid)) {
         const old = combined.get(String(member.uid));
-        combined.set(String(member.uid), { ...old, ...member, name: member.name || old?.name || "", avatar: member.avatar || old?.avatar || "" });
+        combined.set(String(member.uid), { ...old, ...member, ...mergeActivity(old, member), isAdmin: Boolean(old?.isAdmin || member.isAdmin), name: member.name || old?.name || "", avatar: member.avatar || old?.avatar || "" });
     }
     const members = [...combined.values()]
         .filter((m) => String(m.groupId || m.groupName) === String(grid))
@@ -271,31 +274,72 @@ function saveAccountSession(sessionObj, api = null) {
     activateActivityAccount(ws, uid);
     ws.activeUid = uid;
     fs.writeFileSync(ws.activeFile, uid);
-    groupsCache.clear();
-    friendsCache.clear();
+    invalidateCatalogs(ws, uid);
 }
 
-const groupsCache = wsMap("groupsCache");
-const friendsCache = wsMap("friendsCache");
-const CACHE_TTL_MS = 45000;
-
-function isRateLimitError(err) {
-    const msg = String(err?.message || err || "");
-    return err?.status === 429 || err?.response?.status === 429 || msg.includes("429") || msg.toLowerCase().includes("too many requests");
+function invalidateCatalogs(ws, uid) {
+    invalidateCatalog(ws.groupsCache, uid);
+    invalidateCatalog(ws.friendsCache, uid);
 }
 
-async function withRetry429(fn, retries = 2, baseMs = 1500) {
-    let lastErr;
-    for (let attempt = 0; attempt <= retries; attempt++) {
+async function fetchGroups(ws, uid, previous) {
+    const api = await getApi(uid);
+    const result = await api.getAllGroups();
+    const { grids } = saveGroupMembership(ws.sessionsDir, uid, result);
+    const groups = new Map();
+    let retryAt;
+    for (let i = 0; i < grids.length; i += 20) {
+        const chunk = grids.slice(i, i + 20);
         try {
-            return await fn();
-        } catch (e) {
-            lastErr = e;
-            if (!isRateLimitError(e) || attempt === retries) throw e;
-            await sleep(baseMs * (attempt + 1));
+            const info = await api.getGroupInfo(chunk);
+            for (const grid of chunk) {
+                const g = info.gridInfoMap?.[grid];
+                if (!g) continue;
+                groups.set(grid, {
+                    grid, name: g.name, total: g.totalMember, max: g.maxMember,
+                    avatar: g.avt || g.fullAvt || "",
+                    isHidden: Boolean(g.setting?.lockViewMember),
+                    isReadOnly: Boolean(g.setting?.lockSendMsg),
+                    isAdmin: (g.adminIds || []).includes(uid),
+                    link: g.globalId ? "https://zalo.me/g/" + g.globalId : "",
+                    ownerUid: uid,
+                });
+            }
+        } catch (error) {
+            if (error.status === 401 || error.response?.status === 401 || error.reason === "wrong_account") throw error;
+            if (isUpstreamRateLimit(error)) {
+                retryAt = error.retryAt;
+                break;
+            }
+        }
+        if (i + 20 < grids.length) await sleep(350);
+    }
+    const partial = groups.size < grids.length;
+    if (partial) {
+        const saved = readActivityGroups(ws, uid);
+        const old = new Map(previous.map(group => [group.grid, group]));
+        for (const grid of grids) {
+            if (groups.has(grid)) continue;
+            const meta = old.get(grid) || saved[grid];
+            groups.set(grid, { ...saved[grid], grid, ownerUid: uid, metadataUnavailable: true,
+                name: meta?.name || "Nhóm " + grid, total: meta?.total || 0, max: meta?.max || 1000,
+                avatar: meta?.avatar || "", isHidden: Boolean(meta?.isHidden), isReadOnly: Boolean(meta?.isReadOnly),
+                isAdmin: false, link: "" });
         }
     }
-    throw lastErr;
+    return { data: [...groups.values()], partial, retryAt };
+}
+
+async function fetchFriends(uid) {
+    const api = await getApi(uid);
+    const list = await api.getAllFriends();
+    if (!Array.isArray(list)) throw Error("Chưa nhận được danh sách bạn bè từ Zalo.");
+    const data = list.map(f => ({
+        uid: String(f.userId || f.uid || ""), name: f.displayName || f.zaloName || "",
+        zaloName: f.zaloName || "", phone: f.phoneNumber || "", avatar: f.avatar || "",
+        ownerUid: uid, ownerName: "", ownerUids: [uid],
+    })).filter(f => f.uid);
+    return { data };
 }
 
 function stopActiveListener() {
@@ -305,6 +349,7 @@ function stopActiveListener() {
             ws.listenerApi.listener.stop();
         }
     } catch { /* ignore */ }
+    ws.listenerApi = null;
     ws.listenerActive = false;
     ws.listenerError = null;
 }
@@ -384,6 +429,7 @@ async function getApi(uid = null) {
         failure.accountUid = targetUid || undefined;
         if (failure.status === 401 || failure.reason === "wrong_account") {
             apiPool.delete(targetUid);
+            invalidateCatalogs(ws, targetUid);
             if (ws.listenerApi?.getContext().uid === targetUid) stopActiveListener();
         }
         throw failure;
@@ -466,6 +512,7 @@ async function scanSingleGroupMembers(api, grid, { detail = true, scanChat = tru
     const base = new Map((g.currentMems || []).map((m) => [m.id, m]));
 
     const chatSenders = new Map();
+    const historyNames = new Map();
     const warnings = [];
     const notices = [];
     const phoneSync = readPhoneSyncStatus(getWs(), String(api.getContext().uid));
@@ -482,8 +529,13 @@ async function scanSingleGroupMembers(api, grid, { detail = true, scanChat = tru
     // Merge any Realtime / cached WebSocket UIDs seen in this group
     if (scanChat && getWs().listenerApi === api && getWs().listenerActive) {
         try {
-            await pullReactionHistory(api.listener, ThreadType.Group);
+            const replay = await pullReactionHistory(api.listener, ThreadType.Group);
+            if (replay.evicted || replay.stopped === 'timeout' || replay.stopped === 'invalid_cursor') {
+                warnings.push('Lịch sử cảm xúc có thể thiếu. Chỉ thống kê các UID đã nhận được.');
+            }
         } catch (error) { warnings.push(error.message || String(error)); }
+    } else if (scanChat) {
+        notices.push('Bật Bắt mem Realtime rồi quét lại để nhận thêm lịch sử cảm xúc và các lượt mới.');
     }
     const reactionIds = new Set();
     const activityEvidence = new Map();
@@ -589,7 +641,9 @@ async function scanSingleGroupMembers(api, grid, { detail = true, scanChat = tru
                     cloudFiltered = true;
                 }
                 for (const m of msgs) {
-                    extractIdsFromMessage(m, chatSenders, baseIds);
+                    extractIdsFromMessage(m, historyNames, baseIds);
+                    const sender = normalizeUid((m.data || m).uidFrom);
+                    if (sender) chatSenders.set(sender, historyNames.get(sender) || chatSenders.get(sender) || "");
                 }
                 if (cloudFiltered && !msgs.length) break;
                 if (page === 0 && msgs.length === 0 && !isOld && !triedOldFallback) {
@@ -632,7 +686,7 @@ async function scanSingleGroupMembers(api, grid, { detail = true, scanChat = tru
 
     const buildMember = (id, pr) => {
         const b = base.get(id) || {};
-        const chatName = chatSenders.get(id) || "";
+        const chatName = chatSenders.get(id) || historyNames.get(id) || "";
         const isAdmin = (g.adminIds || []).includes(id);
         const fromBoard = boardIds.has(id) && !knownNormalIds.has(id);
         const fromLink = linkIds.has(id) && !knownNormalIds.has(id);
@@ -646,6 +700,7 @@ async function scanSingleGroupMembers(api, grid, { detail = true, scanChat = tru
             fromReaction: reactionIds.has(id),
             reactionSource: activityEvidence.get(id)?.reactionSource,
             reactionMessageIds: activityEvidence.get(id)?.reactionMessageIds,
+            reactionTypes: activityEvidence.get(id)?.reactionTypes,
             groupId: String(grid),
             fromBoard,
             fromLink,
@@ -878,6 +933,7 @@ async function runJoinJob({ linksRaw, delay = 5, maxTargets = 0 }) {
                 const link = links[i];
                 try {
                     await api.joinGroupLink(link);
+                    invalidateCatalog(ws.groupsCache, String(api.getContext().uid));
                     job.sent += 1;
                     job.done += 1;
                     pushJobLog(`OK (${i + 1}/${links.length}) Đã tham gia: ${link}`);
@@ -1091,7 +1147,7 @@ async function startWorkspaceListener(ws, api) {
     if (ws.listenerApi && ws.listenerApi.listener !== api.listener) stopActiveListener();
     ws.listenerApi = api;
     ws.listenerError = null;
-    const recordRt = (uid, name, groupName, fromReaction = false, evidence = null) => {
+    const recordRt = (uid, name, groupName, fromReaction = false, evidence = null, sentMessage = !fromReaction) => {
         if (String(api.getContext().uid) !== ws.activityAccountUid) return;
         uid = normalizeUid(uid);
         if (!uid || !groupName) return;
@@ -1103,13 +1159,8 @@ async function startWorkspaceListener(ws, api) {
             name: name || prev?.name || "",
             zaloName: name || prev?.zaloName || "",
             isAdmin: false,
-            fromChat: !fromReaction || Boolean(prev?.fromChat),
-            fromReaction: fromReaction || Boolean(prev?.fromReaction),
-            ...(fromReaction && evidence ? {
-                reactionSource: prev?.reactionSource || evidence.reactionSource,
-                reactionMessageIds: [...new Set([...(prev?.reactionMessageIds || []), ...evidence.reactionMessageIds])],
-                reactionEventId: evidence.reactionEventId,
-            } : prev?.reactionSource ? { reactionSource: prev.reactionSource, reactionMessageIds: prev.reactionMessageIds } : {}),
+            ...mergeActivity(prev, { ...evidence, fromReaction, fromChat: sentMessage }),
+            reactionEventId: evidence?.reactionEventId || prev?.reactionEventId,
             groupId: String(groupName),
             groupName: groupName || "",
             lastSeen: new Date().toLocaleTimeString("vi-VN", { hour12: false }),
@@ -1145,7 +1196,8 @@ async function startWorkspaceListener(ws, api) {
             }
             const names = new Map();
             extractIdsFromMessage(msg, names, new Set());
-            for (const [uid, name] of names) recordRt(uid, name, String(msg.threadId || ""), fromReaction);
+            const sender = normalizeUid((msg.data || msg).uidFrom);
+            for (const [uid, name] of names) recordRt(uid, name, String(msg.threadId || "").replace(/^g/, ""), false, null, uid === sender);
         };
         api.listener.on("message", (msg) => {
             if (msg.type === ThreadType.Group) recordMessage(msg);
@@ -1162,8 +1214,9 @@ async function startWorkspaceListener(ws, api) {
             for (const rx of reactions || []) recordMessage(rx, true);
         });
         api.listener.on("group_event", (ev) => {
-            if (["join", "leave", "remove_member", "update", "unknown"].includes(ev.type) && !ws.membershipRefreshTimer) {
-                ws.groupsCache.clear();
+            const changed = ["join", "leave", "remove_member", "update", "unknown"].includes(ev.type);
+            if (changed) invalidateCatalog(ws.groupsCache, String(api.getContext().uid));
+            if (changed && !ws.membershipRefreshTimer) {
                 ws.membershipRefreshTimer = setTimeout(async () => {
                     ws.membershipRefreshTimer = null;
                     if (ws.listenerApi?.listener !== api.listener) return;
@@ -1203,8 +1256,10 @@ async function startWorkspaceListener(ws, api) {
         }
 
         await ensureListenerStarted(api.listener);
+        if (ws.listenerApi?.listener !== api.listener) return;
         ws.listenerActive = connectionSnapshot(api.listener).ready;
     } catch (e) {
+        if (ws.listenerApi?.listener !== api.listener) return;
         ws.listenerActive = false;
         ws.listenerError = e.message || String(e);
         throw e;
@@ -1219,7 +1274,7 @@ const server = http.createServer((req, res) => {
         const url = new URL(req.url, `http://localhost:${PORT}`);
         try {
             if (req.method === "GET" && url.pathname === "/api/health") {
-                return json(res, 200, { ok: true, version: "backend-session-status-v13", startedAt: STARTED_AT });
+                return json(res, 200, { ok: true, version: "backend-catalog-cache-v15", startedAt: STARTED_AT });
             }
             if (req.method === "GET" && url.pathname === "/") {
                 res.writeHead(302, { Location: "http://localhost:3000" });
@@ -1234,7 +1289,6 @@ const server = http.createServer((req, res) => {
 
             if (req.method === "POST" && url.pathname === "/api/accounts/check") {
                 const accounts = listAccounts();
-                const prevActive = ws.activeUid;
                 const results = [];
                 for (const acc of accounts) {
                     try {
@@ -1259,7 +1313,10 @@ const server = http.createServer((req, res) => {
                         });
                     } catch (e) {
                         const failure = sessionFailure(e);
-                        if (failure.status === 401 || failure.reason === "wrong_account") apiPool.delete(acc.uid);
+                        if (failure.status === 401 || failure.reason === "wrong_account") {
+                            apiPool.delete(acc.uid);
+                            invalidateCatalogs(ws, acc.uid);
+                        }
                         results.push({
                             ...acc,
                             live: false,
@@ -1268,7 +1325,6 @@ const server = http.createServer((req, res) => {
                         });
                     }
                 }
-                ws.activeUid = prevActive;
                 return json(res, 200, { activeUid: ws.activeUid, accounts: results });
             }
 
@@ -1280,8 +1336,6 @@ const server = http.createServer((req, res) => {
                 if (!s) return json(res, 404, { error: "Không tìm thấy phiên của tài khoản này" });
                 stopActiveListener();
                 activateActivityAccount(ws, String(uid));
-                groupsCache.clear();
-                friendsCache.clear();
                 ws.activeUid = String(uid);
                 ws.listenerManualStop = false;
                 fs.writeFileSync(ws.activeFile, ws.activeUid);
@@ -1298,8 +1352,7 @@ const server = http.createServer((req, res) => {
                         activateActivityAccount(ws, null);
                     }
                     apiPool.delete(targetUid);
-                    groupsCache.clear();
-                    friendsCache.clear();
+                    invalidateCatalogs(ws, targetUid);
                     const fp = path.join(ws.sessionsDir, `${targetUid}.json`);
                     try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch { /* ignore */ }
                     if (ws.activeUid === targetUid) ws.activeUid = null;
@@ -1315,6 +1368,8 @@ const server = http.createServer((req, res) => {
 
             if (req.method === "GET" && url.pathname === "/api/me") {
                 let s;
+                const changed = () => s && String(s.uid) !== ws.activeUid;
+                const conflict = () => json(res, 409, { reason: "account_changed", error: "Tài khoản đã thay đổi. Hãy làm mới trang." });
                 try {
                     s = loadSession();
                     if (!s) return json(res, 200, { loggedIn: false, accounts: listAccounts() });
@@ -1328,10 +1383,13 @@ const server = http.createServer((req, res) => {
                         phone: p.phoneNumber || s.phone || "(ẩn)",
                         avatar: p.avatar || s.avatar || "",
                     };
-                    saveAccountSession(updated, api);
+                    // Refresh the profile without reselecting a previous account after a slow read.
+                    if (changed()) return conflict();
+                    writeSessionFile(sessionCodec, ws.sessionsDir, ws.id, captureSessionCredentials(api, updated));
                     if (!ws.listenerActive && !ws.listenerManualStop) {
                         await startWorkspaceListener(ws, api);
                     }
+                    if (changed()) return conflict();
                     return json(res, 200, {
                         loggedIn: true,
                         uid: String(ctx.uid),
@@ -1342,8 +1400,12 @@ const server = http.createServer((req, res) => {
                         accounts: listAccounts(),
                     });
                 } catch (e) {
+                    if (changed()) return conflict();
                     const failure = sessionFailure(e);
-                    if (s?.uid && (failure.status === 401 || failure.reason === "wrong_account")) apiPool.delete(String(s.uid));
+                    if (s?.uid && (failure.status === 401 || failure.reason === "wrong_account")) {
+                        apiPool.delete(String(s.uid));
+                        invalidateCatalogs(ws, String(s.uid));
+                    }
                     const accounts = listAccounts();
                     const saved = s || accounts.find(account => account.uid === ws.activeUid);
                     return json(res, 200, {
@@ -1369,97 +1431,25 @@ const server = http.createServer((req, res) => {
                 return json(res, 200, ws.loginState);
             }
 
-            if (req.method === "GET" && url.pathname === "/api/groups") {
-                const mergeAll = url.searchParams.get("all") === "1";
-                const force = url.searchParams.get("force") === "1";
-                const cacheKey = `${ws.activeUid || "default"}_${mergeAll ? "all" : "one"}`;
-                const cached = groupsCache.get(cacheKey);
-                if (!force && cached && Date.now() - cached.ts < CACHE_TTL_MS) {
-                    return json(res, 200, { groups: cached.data, cached: true });
-                }
+            if (req.method === "GET" && ["/api/groups", "/api/friends", "/api/activity/groups"].includes(url.pathname)
+                && url.searchParams.has("accountUid") && !normalizeUid(url.searchParams.get("accountUid"))) {
+                return json(res, 400, { error: "UID tài khoản không hợp lệ." });
+            }
 
-                const fetchGroupsForApi = async (api, ownerUid = "", ownerName = "") => {
-                    const resAll = await withRetry429(() => api.getAllGroups());
-                    const membership = saveGroupMembership(ws.sessionsDir, String(api.getContext().uid), resAll);
-                    const grids = membership.grids;
-                    const list = [];
-                    for (let i = 0; i < grids.length; i += 20) {
-                        const chunk = grids.slice(i, i + 20);
-                        try {
-                            const info = await withRetry429(() => api.getGroupInfo(chunk), 2, 1200);
-                            for (const gid of Object.keys(info.gridInfoMap || {})) {
-                                const g = info.gridInfoMap[gid];
-                                list.push({
-                                    grid: gid,
-                                    name: g.name,
-                                    total: g.totalMember,
-                                    max: g.maxMember,
-                                    avatar: g.avt || g.fullAvt || "",
-                                    isHidden: Boolean(g.setting?.lockViewMember),
-                                    isReadOnly: Boolean(g.setting?.lockSendMsg),
-                                    isAdmin: (g.adminIds || []).includes(String(api.getContext().uid)),
-                                    link: g.globalId ? `https://zalo.me/g/${g.globalId}` : "",
-                                    ownerUid: ownerUid || String(api.getContext().uid), ...(ownerName ? { ownerName } : {}),
-                                });
-                            }
-                        } catch { /* ignore chunk error */ }
-                        if (i + 20 < grids.length) await sleep(350);
-                    }
-                    const listed = new Set(list.map(group => group.grid));
-                    const saved = readActivityGroups(ws, String(api.getContext().uid));
-                    for (const grid of grids) if (!listed.has(grid)) list.push({ ...saved[grid], grid,
-                        name: saved[grid]?.name || `Nhóm ${grid}`, total: saved[grid]?.total || 0, max: saved[grid]?.max || 1000,
-                        avatar: saved[grid]?.avatar || "", isHidden: saved[grid]?.isHidden || false, isAdmin: false, link: "",
-                        ownerUid: String(api.getContext().uid), metadataUnavailable: true });
-                    return list;
-                };
-
-                try {
-                    if (!mergeAll) {
-                        const api = await getApi();
-                        const out = await fetchGroupsForApi(api);
-                        out.sort((a, b) => b.total - a.total);
-                        groupsCache.set(cacheKey, { ts: Date.now(), data: out });
-                        return json(res, 200, { groups: out });
-                    }
-
-                    const accounts = listAccounts();
-                    if (!accounts.length) {
-                        const api = await getApi();
-                        const out = await fetchGroupsForApi(api);
-                        out.sort((a, b) => b.total - a.total);
-                        groupsCache.set(cacheKey, { ts: Date.now(), data: out });
-                        return json(res, 200, { groups: out });
-                    }
-
-                    const merged = new Map();
-                    let lastErr = null;
-                    for (let idx = 0; idx < accounts.length; idx++) {
-                        const acc = accounts[idx];
-                        try {
-                            const api = await getApi(acc.uid);
-                            const items = await fetchGroupsForApi(api, acc.uid, acc.name || acc.uid);
-                            for (const item of items) {
-                                const existing = merged.get(item.grid);
-                                if (!existing || (!existing.isAdmin && item.isAdmin)) {
-                                    merged.set(item.grid, item);
-                                }
-                            }
-                        } catch (err) {
-                            lastErr = err;
-                        }
-                        if (idx + 1 < accounts.length) await sleep(350);
-                    }
-                    if (merged.size === 0 && lastErr) throw lastErr;
-                    const out = [...merged.values()].sort((a, b) => b.total - a.total);
-                    groupsCache.set(cacheKey, { ts: Date.now(), data: out });
-                    return json(res, 200, { groups: out });
-                } catch (err) {
-                    if (!force && cached?.data?.length) {
-                        return json(res, 200, { groups: cached.data, stale: true });
-                    }
-                    throw err;
-                }
+            if (req.method === "GET" && ["/api/groups", "/api/friends"].includes(url.pathname)) {
+                const kind = url.pathname === "/api/groups" ? "groups" : "friends";
+                const merged = url.searchParams.get("all") === "1";
+                const uid = normalizeUid(url.searchParams.get("accountUid") || ws.activeUid || listAccounts()[0]?.uid);
+                const accounts = merged ? listAccounts() : uid ? [{ uid }] : [];
+                if (!accounts.length) throw new SessionAccessError("Chưa đăng nhập tài khoản nào. Hãy bấm Đăng nhập QR.", "not_logged_in");
+                const data = await readCatalog({
+                    cache: kind === "groups" ? ws.groupsCache : ws.friendsCache,
+                    kind, accounts, merged,
+                    force: url.searchParams.get("force") === "1",
+                    preferCached: url.searchParams.get("preferCached") === "1",
+                    fetchRows: kind === "groups" ? (id, previous) => fetchGroups(ws, id, previous) : fetchFriends,
+                });
+                return json(res, 200, data);
             }
 
             if (req.method === "GET" && url.pathname === "/api/find-user") {
@@ -1484,73 +1474,18 @@ const server = http.createServer((req, res) => {
                 return json(res, 200, { started: true, jobId: ws.currentJob.id });
             }
 
-            if (req.method === "GET" && url.pathname === "/api/friends") {
-                const mergeAll = url.searchParams.get("all") === "1";
-                const force = url.searchParams.get("force") === "1";
-                const cacheKey = `${ws.activeUid || "default"}_${mergeAll ? "all" : "one"}`;
-                const cached = friendsCache.get(cacheKey);
-                if (!force && cached && Date.now() - cached.ts < CACHE_TTL_MS) {
-                    return json(res, 200, { friends: cached.data, cached: true });
-                }
-
-                const mapFriends = (list, ownerUid = "", ownerName = "") =>
-                    (list || []).map((f) => ({
-                        uid: String(f.userId || f.uid || ""),
-                        name: f.displayName || f.zaloName || "",
-                        zaloName: f.zaloName || "",
-                        phone: f.phoneNumber || "",
-                        avatar: f.avatar || "",
-                        ...(ownerUid ? { ownerUid, ownerName } : {}),
-                    })).filter((f) => f.uid);
-
-                try {
-                    if (!mergeAll) {
-                        const api = await getApi();
-                        const list = await withRetry429(() => api.getAllFriends());
-                        const out = mapFriends(list);
-                        friendsCache.set(cacheKey, { ts: Date.now(), data: out });
-                        return json(res, 200, { friends: out });
-                    }
-
-                    const accounts = listAccounts();
-                    if (!accounts.length) {
-                        const api = await getApi();
-                        const list = await withRetry429(() => api.getAllFriends());
-                        const out = mapFriends(list);
-                        friendsCache.set(cacheKey, { ts: Date.now(), data: out });
-                        return json(res, 200, { friends: out });
-                    }
-
-                    const merged = new Map();
-                    let lastErr = null;
-                    for (let idx = 0; idx < accounts.length; idx++) {
-                        const acc = accounts[idx];
-                        try {
-                            const api = await getApi(acc.uid);
-                            const list = await withRetry429(() => api.getAllFriends());
-                            for (const f of mapFriends(list, acc.uid, acc.name || acc.uid)) {
-                                if (!merged.has(f.uid)) merged.set(f.uid, f);
-                            }
-                        } catch (err) {
-                            lastErr = err;
-                        }
-                        if (idx + 1 < accounts.length) await sleep(350);
-                    }
-                    if (merged.size === 0 && lastErr) throw lastErr;
-                    const out = [...merged.values()];
-                    friendsCache.set(cacheKey, { ts: Date.now(), data: out });
-                    return json(res, 200, { friends: out });
-                } catch (err) {
-                    if (!force && cached?.data?.length) {
-                        return json(res, 200, { friends: cached.data, stale: true });
-                    }
-                    throw err;
-                }
-            }
-
             if (req.method === "GET" && url.pathname === "/api/activity/groups") {
+                if (url.searchParams.get("all") === "1") {
+                    const accounts = listAccounts();
+                    const groups = accounts.flatMap(account => Object.values(readActivityGroups(ws, account.uid))
+                        .map(group => ({ ...group, ownerUid: account.uid, ownerName: account.name || account.uid })));
+                    return json(res, 200, { groups });
+                }
                 const uid = normalizeUid(url.searchParams.get("accountUid") || ws.activeUid);
-                const groups = Object.values(readActivityGroups(ws, uid));
+                const groups = Object.values(readActivityGroups(ws, uid)).map(group => ({
+                    ...group,
+                    ownerUid: uid,
+                }));
                 return json(res, 200, { groups, membership: readGroupMembership(ws.sessionsDir, uid) });
             }
 
@@ -1671,41 +1606,60 @@ const server = http.createServer((req, res) => {
 
             if (req.method === "POST" && url.pathname === "/api/scan-multi") {
                 if (ws.multiScanJob?.running) return json(res, 409, { error: "Đang quét gộp nhóm rồi." });
-                const { grids = [], detail = true, chat = true, pages = 30 } = await readBody(req);
-                if (!grids.length) return json(res, 400, { error: "Chưa chọn nhóm nào" });
+                const { grids = [], groups, detail = true, chat = true, pages = 30 } = await readBody(req);
+                let targets;
+                try {
+                    targets = normalizeMultiScanTargets(groups ?? grids, ws.activeUid, listAccounts());
+                } catch (error) {
+                    return json(res, 400, { error: error.message || "Danh sách nhóm không hợp lệ." });
+                }
 
-                const api = await getApi();
+                const pageCount = Number(pages);
+                const maxPages = Number.isFinite(pageCount) ? Math.max(0, Math.min(1000, Math.floor(pageCount))) : 30;
                 const merged = new Map();
                 const scanJob = {
                     running: true,
                     stopRequested: false,
-                    totalGroups: grids.length,
+                    totalGroups: targets.length,
                     doneGroups: 0,
                     currentGroup: "",
                     totalUnique: 0,
                     totalFromChat: 0,
                     members: [],
+                    failedGroups: [],
                 };
                 ws.multiScanJob = scanJob;
 
                 wsStorage.run(ws, async () => {
                     try {
-                        for (const grid of grids) {
+                        const accountApis = new Map();
+                        for (const target of targets) {
                             if (scanJob.stopRequested) break;
-                            scanJob.currentGroup = grid;
+                            scanJob.currentGroup = target.grid;
                             try {
-                                const resScan = await scanSingleGroupMembers(api, grid, {
+                                let api = accountApis.get(target.accountUid);
+                                if (!api) {
+                                    api = await getApi(target.accountUid);
+                                    accountApis.set(target.accountUid, api);
+                                }
+                                const resScan = await scanSingleGroupMembers(api, target.grid, {
                                     detail,
                                     scanChat: chat,
-                                    maxPages: Number(pages),
+                                    maxPages,
                                 });
-                                scanJob.currentGroup = resScan.groupName;
+                                scanJob.currentGroup = `${resScan.groupName} · ${target.accountUid}`;
                                 scanJob.totalFromChat += resScan.scannedFromChat || 0;
                                 for (const m of resScan.members) {
-                                    if (!merged.has(m.uid)) merged.set(m.uid, m);
+                                    addUniqueMember(merged, m);
                                 }
                                 scanJob.totalUnique = merged.size;
-                            } catch { /* ignore group error */ }
+                            } catch (error) {
+                                scanJob.failedGroups.push({
+                                    grid: target.grid,
+                                    accountUid: target.accountUid,
+                                    error: error?.message || String(error),
+                                });
+                            }
                             scanJob.doneGroups += 1;
                         }
                         scanJob.members = [...merged.values()];
@@ -1764,6 +1718,7 @@ const server = http.createServer((req, res) => {
                 const connection = ws.listenerApi ? connectionSnapshot(ws.listenerApi.listener) : null;
                 ws.listenerActive = connection?.ready || false;
                 return json(res, 200, {
+                    accountUid: ws.activeUid,
                     active: ws.listenerActive,
                     connecting: connection ? ["connecting", "handshaking"].includes(connection.phase) : false,
                     connection,
@@ -1779,6 +1734,7 @@ const server = http.createServer((req, res) => {
                 let previous=null;
                 try{previous=JSON.parse(fs.readFileSync(path.join(accountActivityPath(ws.sessionsDir,uid),'zdb_status.json'),'utf8'));}catch{}
                 if(previous?.running)previous={...previous,running:false,status:'interrupted',message:'Tiến trình ZDB bị gián đoạn; chưa xác nhận kết quả.'};
+                if(previous?.warning&&previous.report?.targetFiles>0&&previous.report?.reactorUids===0)previous={...previous,warning:'Gói ZDB của nhóm đã đọc không có UID người thả cảm xúc trong định dạng nhận diện được. Muốn lấy UID lịch sử Zalo còn cung cấp, hãy dùng mục “Cảm xúc từ Zalo Web”.'};
                 return json(res,200,previous||{running:false,status:'idle',message:''});
             }
             if (req.method === 'POST' && url.pathname === '/api/sync-zdb') {
@@ -1900,7 +1856,7 @@ const server = http.createServer((req, res) => {
                         for (const [key, incoming] of phone.rows) {
                             const previous = syncMap.get(key);
                             if (!previous) added++;
-                            syncMap.set(key, { ...previous, ...incoming, name: incoming.name || previous?.name || "", zaloName: incoming.zaloName || previous?.zaloName || "", avatar: previous?.avatar || "", fromReaction: Boolean(previous?.fromReaction) });
+                            syncMap.set(key, { ...previous, ...incoming, ...mergeActivity(previous, incoming), name: incoming.name || previous?.name || "", zaloName: incoming.zaloName || previous?.zaloName || "", avatar: previous?.avatar || "" });
                         }
                         writeRealtimeAccount(ws, job.accountUid, syncMap);
                         const phoneReport = { ...phone.report, errors: syncErrors || [] };
@@ -2014,6 +1970,7 @@ const server = http.createServer((req, res) => {
                 if (!uids.length) return json(res, 400, { error: "Thiếu danh sách UID" });
                 const api = await getApi();
                 const r = await api.createGroup({ name: name.trim(), members: uids });
+                invalidateCatalog(ws.groupsCache, String(api.getContext().uid));
                 return json(res, 200, {
                     groupId: r.groupId,
                     successCount: (r.sucessMembers || []).length,
@@ -2033,14 +1990,18 @@ const server = http.createServer((req, res) => {
                 if (!link?.trim()) return json(res, 400, { error: "Thiếu link nhóm" });
                 const api = await getApi();
                 await api.joinGroupLink(link.trim());
+                invalidateCatalog(ws.groupsCache, String(api.getContext().uid));
                 return json(res, 200, { ok: true });
             }
 
             json(res, 404, { error: "Not found" });
         } catch (e) {
             if (e instanceof SessionAccessError) return json(res, e.status, { ok: false, reason: e.reason, accountUid: e.accountUid, error: e.message, message: e.message });
-            if (isRateLimitError(e)) {
-                return json(res, 429, { error: "Zalo đang giới hạn tốc độ (429). Vui lòng đợi 15–30 giây rồi thử lại." });
+            if (isUpstreamRateLimit(e) || e.retryAt) {
+                const seconds = Math.max(0, Math.ceil((e.retryAt - Date.now()) / 1000));
+                if (seconds) res.setHeader("Retry-After", seconds);
+                const hint = seconds ? "Có thể thử lại sau " + seconds + " giây." : "Vui lòng thử lại sau.";
+                return json(res, 429, { retryAt: e.retryAt, error: "Zalo đang giới hạn tốc độ (" + (Number(e.code) === 221 ? 221 : 429) + "). " + hint });
             }
             json(res, 500, { error: e.message || String(e) });
         }

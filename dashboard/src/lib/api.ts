@@ -19,10 +19,11 @@ function getWorkspaceId(): string {
   return wid;
 }
 
-export async function apiFetch<T>(url: string, opts: RequestInit = {}): Promise<T> {
+export async function apiFetch<T>(url: string, opts: RequestInit & { isCurrent?: () => boolean } = {}): Promise<T> {
+  const { isCurrent, ...request } = opts;
   const wid = getWorkspaceId();
   const res = await fetch(url, {
-    ...opts,
+    ...request,
     headers: {
       "Content-Type": "application/json",
       "X-Workspace-Id": wid,
@@ -31,7 +32,7 @@ export async function apiFetch<T>(url: string, opts: RequestInit = {}): Promise<
   });
   const data = await readApiJson(res);
   if (!res.ok) {
-    if (res.status === 401 && typeof window !== "undefined") {
+    if (res.status === 401 && typeof window !== "undefined" && (!isCurrent || isCurrent())) {
       const queryAccount = new URL(url, window.location.origin).searchParams.get("accountUid");
       let bodyAccount: string | undefined;
       if (typeof opts.body === "string") {

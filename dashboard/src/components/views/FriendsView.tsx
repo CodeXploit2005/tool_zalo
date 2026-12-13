@@ -11,6 +11,8 @@ import { EmptyState } from "@/components/ui/EmptyState";
 import { downloadCsv, filterByKeyword, maskString } from "@/lib/utils";
 
 export function FriendsView({
+  catalogLabel,
+  merged,
   friends,
   loading,
   maskSensitive,
@@ -21,6 +23,8 @@ export function FriendsView({
   onRefresh,
   onAction,
 }: {
+  catalogLabel: string;
+  merged: boolean;
   friends: ZaloFriend[];
   loading: boolean;
   maskSensitive: boolean;
@@ -65,7 +69,8 @@ export function FriendsView({
             <div>
               <h2 className="text-base font-semibold text-[var(--text-primary)]">Danh sách bạn bè</h2>
               <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                Tổng cộng {friends.length} bạn bè trong tài khoản đang kết nối
+                {catalogLabel} · {loading && !friends.length ? "Đang tải bạn bè…" : friends.length + " bạn bè"}
+                {loading && friends.length > 0 && " · Đang cập nhật…"}
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -170,6 +175,9 @@ export function FriendsView({
                             <p className="text-[11px] text-[var(--text-secondary)] font-mono select-all">
                               {f.uid}
                             </p>
+                            {merged && f.ownerUid && <p className="mt-1 text-[11px] text-blue-500 break-words">
+                              Nguồn { (f.ownerUids || [f.ownerUid]).map(uid => maskString(uid)).join(" · ") }
+                            </p>}
                           </div>
                         </div>
                       </td>

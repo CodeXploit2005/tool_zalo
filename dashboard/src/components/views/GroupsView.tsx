@@ -23,12 +23,14 @@ import { Avatar } from "@/components/ui/Avatar";
 import { Select } from "@/components/ui/Select";
 import { TableSkeleton } from "@/components/ui/Skeleton";
 import { EmptyState } from "@/components/ui/EmptyState";
-import { downloadCsv, filterByKeyword } from "@/lib/utils";
+import { downloadCsv, filterByKeyword, maskString } from "@/lib/utils";
 
 type FilterMode = "all" | "admin" | "hidden" | "public" | "big";
 type SortMode = "total_desc" | "total_asc" | "name_asc" | "name_desc";
 
 export function GroupsView({
+  catalogLabel,
+  merged,
   groups,
   loading,
   selectedIds,
@@ -41,6 +43,8 @@ export function GroupsView({
   onInviteToGroup,
   onSendToSelected,
 }: {
+  catalogLabel: string;
+  merged: boolean;
   groups: ZaloGroup[];
   loading: boolean;
   selectedIds: Set<string>;
@@ -98,7 +102,8 @@ export function GroupsView({
             <div>
               <h2 className="text-base font-semibold text-[var(--text-primary)]">Danh sách nhóm Zalo</h2>
               <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                Quản lý {groups.length} nhóm, kiểm tra quyền quản trị và sức chứa thành viên
+                {catalogLabel} · {loading && !groups.length ? "Đang tải nhóm…" : groups.length + " nhóm"}
+                {loading && groups.length > 0 && " · Đang cập nhật…"}
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -237,9 +242,9 @@ export function GroupsView({
                             </p>
                             <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
                               <p className="text-[11px] text-[var(--text-secondary)] font-mono">{g.grid}</p>
-                              {g.ownerName ? (
-                                <span className="px-1.5 py-0.5 rounded bg-blue-600/10 text-blue-500 text-[10px] font-medium truncate max-w-[140px]">
-                                  TK: {g.ownerName}
+                              {merged && g.ownerUid ? (
+                                <span className="px-1.5 py-0.5 rounded bg-blue-600/10 text-blue-500 text-[11px] font-medium break-words">
+                                  Nguồn {(g.ownerUids || [g.ownerUid]).map(uid => maskString(uid)).join(" · ")}
                                 </span>
                               ) : null}
                             </div>

@@ -1,6 +1,7 @@
 node_modules/
 dashboard/node_modules/
 dashboard/.next/
+dashboard/.next-production/
 session.json
 sessions/
 active_account.txt

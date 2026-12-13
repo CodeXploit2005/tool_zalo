@@ -14,6 +14,13 @@ export function readAccountActivity(directory, accountUid) {
     try {
         const saved = JSON.parse(fs.readFileSync(path.join(accountActivityPath(directory, accountUid), "web.json"), "utf8"));
         if (saved.accountUid !== String(accountUid)) throw new Error("Account mismatch");
+        if (saved.snapshots?.length && saved.members?.some(m => !Array.isArray(m.reactionTypes))) {
+            const types = new Map();
+            for (const group of parseWebReactions(saved.snapshots, { selfUid: accountUid })) {
+                for (const m of group.members) types.set(`${group.grid}_${m.uid}`, m.reactionTypes);
+            }
+            for (const m of saved.members) m.reactionTypes ??= types.get(`${m.groupId}_${m.uid}`) || [];
+        }
         return saved;
     } catch { return { groups: {}, members: [], snapshots: [] }; }
 }

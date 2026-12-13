@@ -23,7 +23,14 @@ export function pacedAccountApi(api,uid){
    }
    state.starts.set(name,Date.now());
    try{return await value.apply(target,args);}
-   catch(error){if(isUpstreamRateLimit(error))state.blocked.set(name,{until:Date.now()+(Number(error.code)===221?900000:300000),code:error.code});throw error;}
+   catch(error){
+    if(isUpstreamRateLimit(error)){
+     const until=Math.max(Number(error.retryAt)||0,Date.now()+(Number(error.code)===221?900000:300000));
+     state.blocked.set(name,{until,code:error.code});
+     error.retryAt=until;
+    }
+    throw error;
+   }
   }));return functions.get(name);
  }});
  wrappers.set(api,wrapper);wrappers.set(wrapper,wrapper);return wrapper;

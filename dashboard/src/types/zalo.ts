@@ -52,6 +52,7 @@ export interface ZaloGroup {
   isAdmin: boolean;
   link: string;
   ownerUid?: string;
+  ownerUids?: string[];
   ownerName?: string;
 }
 
@@ -62,6 +63,7 @@ export interface ZaloFriend {
   phone: string;
   avatar: string;
   ownerUid?: string;
+  ownerUids?: string[];
   ownerName?: string;
 }
 
@@ -76,6 +78,7 @@ export interface ZaloMember {
   sources?: string[];
   membershipEvidence?: "current" | "observed";
   reactionMessageIds?: string[];
+  reactionTypes?: number[];
   groupId?: string;
   fromBoard?: boolean;
   fromLink?: boolean;
@@ -103,10 +106,12 @@ export interface MultiScanStatus {
   currentGroup?: string;
   totalUnique?: number;
   totalFromChat?: number;
+  failedGroups?: Array<{ grid: string; accountUid: string; error: string }>;
   members: ZaloMember[];
 }
 
 export interface RealtimeStatus {
+  accountUid?: string;
   active: boolean;
   connecting?: boolean;
   count: number;
@@ -130,6 +135,12 @@ export interface PhoneSyncStatus {
 export interface ZdbSyncStatus extends PhoneSyncStatus {
   grid?: string;
   groupName?: string;
+  report?: {
+    targetFiles?: number;
+    rows?: number;
+    reactorUids?: number;
+    senderUids?: number;
+  };
 }
 
 export interface ActivityEntry {

@@ -42,3 +42,14 @@ test('pairing is scoped, expires, rotates, and rejects traversal',t=>{
  const next=createPairingCode(dir,wid,2000);assert.throws(()=>verifyPairingCode(root,first.pairingCode,2001));assert.equal(verifyPairingCode(root,next.pairingCode,2001),wid);
  assert.throws(()=>verifyPairingCode(root,'../test.'+'a'.repeat(48)));
 });
+test('legacy Web snapshots recover reaction types by group and UID', t=>{
+ const dir=temporary(t);
+ saveWebSnapshot(dir,snapshot('111','777'));
+ const file=path.join(dir,'activity','111','web.json');
+ const data=JSON.parse(fs.readFileSync(file,'utf8'));
+ for(const m of data.members) delete m.reactionTypes;
+ fs.writeFileSync(file,JSON.stringify(data));
+ const recovered=readAccountActivity(dir,'111');
+ assert.deepEqual(recovered.members.find(m=>m.uid==='777').reactionTypes,[5]);
+ assert.deepEqual(recovered.members.find(m=>m.uid==='111').reactionTypes,[3]);
+});

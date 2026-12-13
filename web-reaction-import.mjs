@@ -26,14 +26,16 @@ export function parseWebReactions(input, { grid = "", selfUid = "" } = {}) {
         for (const [rawUid, icons] of Object.entries(row.reactions)) {
             const uid = normalizeUid(rawUid === "0" ? selfUid : rawUid);
             if (!uid || !icons || typeof icons !== "object" || Array.isArray(icons)) continue;
-            const valid = Object.entries(icons).some(([type, count]) => /^\d+$/.test(type) && ((typeof count === "number" && Number.isFinite(count) && count > 0) || count === "9k+"));
-            if (!valid) continue;
+            const types = Object.entries(icons).filter(([type, count]) => /^\d+$/.test(type) && Number.isSafeInteger(Number(type)) && ((typeof count === "number" && Number.isFinite(count) && count > 0) || count === "9k+"));
+            if (!types.length) continue;
             if (!group.members.has(uid)) group.members.set(uid, {
                 uid, name: "", zaloName: "", avatar: "", isAdmin: false,
                 fromChat: false, fromReaction: true, groupId, groupName: groupId,
-                reactionSource: "zalo_web", reactionMessageIds: [],
+                reactionSource: "zalo_web", reactionMessageIds: [], reactionTypes: [],
             });
-            group.members.get(uid).reactionMessageIds.push(String(row.rMsgId));
+            const member = group.members.get(uid);
+            for (const [type] of types) if (!member.reactionTypes.includes(Number(type))) member.reactionTypes.push(Number(type));
+            member.reactionMessageIds.push(String(row.rMsgId));
         }
     }
     return [...groups.values()].map((g) => ({ grid: g.grid, rows: g.rows, members: [...g.members.values()] }));
